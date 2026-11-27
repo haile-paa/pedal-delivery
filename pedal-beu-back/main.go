@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"strings"
 	"os/signal"
 	"path/filepath"
 	"syscall"
@@ -24,6 +25,7 @@ import (
 	"github.com/haile-paa/pedal-delivery/internal/websocket"
 	"github.com/haile-paa/pedal-delivery/pkg/database"
 	"github.com/haile-paa/pedal-delivery/pkg/email"
+	"github.com/haile-paa/pedal-delivery/pkg/telegram"
 
 	// "github.com/haile-paa/pedal-delivery/pkg/sms" // PHONE VERIFICATION (commented out — switched to email verification)
 
@@ -137,25 +139,7 @@ func getImageURL(cfg *config.Config, fileType, filename string) string {
 func main() {
 	cfg := config.Load()
 
-	// ========== DEBUG: Print environment variables and config values ==========
-	log.Println("=== DEBUG: Environment Variables ===")
-	log.Printf("DATABASE_URI = %s", os.Getenv("DATABASE_URI"))
-	log.Printf("DATABASE_DATABASE = %s", os.Getenv("DATABASE_DATABASE"))
-	log.Printf("TWILIO_ACCOUNT_SID = %s", os.Getenv("TWILIO_ACCOUNT_SID"))
-	log.Printf("TWILIO_AUTH_TOKEN = %s", os.Getenv("TWILIO_AUTH_TOKEN"))
-	log.Printf("TWILIO_PHONE_NUMBER = %s", os.Getenv("TWILIO_PHONE_NUMBER"))
-	log.Printf("CLOUDINARY_CLOUD_NAME = %s", os.Getenv("CLOUDINARY_CLOUD_NAME"))
-	log.Printf("CLOUDINARY_API_KEY = %s", os.Getenv("CLOUDINARY_API_KEY"))
-	log.Printf("CLOUDINARY_API_SECRET = %s", os.Getenv("CLOUDINARY_API_SECRET"))
-	log.Println("=== DEBUG: Config Values ===")
-	log.Printf("cfg.Database.URI = %s", cfg.Database.URI)
-	log.Printf("cfg.Database.Database = %s", cfg.Database.Database)
-	log.Printf("cfg.Twilio.AccountSID = %s", cfg.Twilio.AccountSID)
-	log.Printf("cfg.Twilio.AuthToken = %s", cfg.Twilio.AuthToken)
-	log.Printf("cfg.Twilio.PhoneNumber = %s", cfg.Twilio.PhoneNumber)
-	log.Printf("cfg.Server.Port = %s", cfg.Server.Port)
-	log.Printf("cfg.Server.Environment = %s", cfg.Server.Environment)
-	// ========================================================================
+	log.Printf("Config loaded (environment=%s, port=%s)", cfg.Server.Environment, cfg.Server.Port)
 
 	if cfg.Server.Environment == "production" {
 		gin.SetMode(gin.ReleaseMode)
@@ -240,14 +224,38 @@ func main() {
 		log.Println("⚠️ Brevo credentials not configured – verification emails will fail")
 	}
 
+	// Telegram bot (optional): phone verification and password-reset codes.
+	tgClient := telegram.NewClient(os.Getenv("TELEGRAM_BOT_TOKEN"))
+	if tgClient.Enabled() {
+		go setupTelegram(tgClient)
+	} else {
+		log.Println("⚠️ TELEGRAM_BOT_TOKEN not set – Telegram verification is disabled")
+	}
+
+	otpService := services.NewOTPService(database.Coll("otp_codes"), cfg.JWT.Secret)
+	authFlow := services.NewAuthFlow(
+		otpService, userRepo, adminRepo,
+		database.Coll("pending_registrations"),
+		database.Coll("telegram_links"),
+		database.Coll("telegram_link_tokens"),
+		emailClient, tgClient,
+	)
+	pushService := services.NewPushService(
+		database.Coll("device_tokens"),
+		database.Coll("push_campaigns"),
+		database.Coll("drivers"),
+	)
+
 	// Initialize services
 	authService := services.NewAuthService(userRepo, adminRepo)
 	orderService := services.NewOrderService(orderRepo, restaurantRepo, userRepo, driverRepo)
 	restaurantService := services.NewRestaurantService(restaurantRepo)
 
 	// Initialize handlers
-	authHandler := handlers.NewAuthHandler(authService, emailClient)
+	authHandler := handlers.NewAuthHandler(authService, emailClient, authFlow)
 	orderHandler := handlers.NewOrderHandler(orderService)
+	orderHandler.SetPushService(pushService)
+	notificationHandler := handlers.NewNotificationHandler(pushService)
 	restaurantHandler := handlers.NewRestaurantHandler(restaurantService)
 	adminHandler := handlers.NewAdminHandler(orderRepo, restaurantRepo, driverRepo, adminRepo)
 	driverHandler := handlers.NewDriverHandler(driverRepo, userRepo) // NEW
@@ -280,17 +288,19 @@ func main() {
 		auth := api.Group("/auth")
 		{
 			auth.POST("/send-otp", authHandler.SendOTP)
-			auth.POST("/verify-otp", handlers.VerifyOTPOnly)
+			auth.POST("/verify-otp", authHandler.VerifyOTPOnly)
 			auth.POST("/register-driver", authHandler.RegisterDriver)
 			auth.POST("/register", authHandler.Register)
 			auth.POST("/login", authHandler.Login) // phone + password login (customers, drivers, admins)
-			auth.POST("/login-otp", authHandler.LoginWithOTP)
 			auth.POST("/driver-login", authHandler.DriverLogin) // username+password login for drivers
 			auth.POST("/refresh", authHandler.RefreshToken)
 			auth.POST("/forgot-password", authHandler.ForgotPassword)
 			auth.POST("/reset-password", authHandler.ResetPassword)
 			auth.GET("/check-phone", handlers.CheckPhoneExists)
 		}
+
+		// Telegram bot webhook (protected by TELEGRAM_WEBHOOK_SECRET header)
+		api.POST("/telegram/webhook", authHandler.TelegramWebhook)
 
 		upload := api.Group("/upload")
 		{
@@ -499,6 +509,11 @@ func main() {
 				admin.POST("/drivers", driverHandler.CreateDriver)
 				admin.PUT("/drivers/:id", driverHandler.UpdateDriver)
 				admin.PUT("/drivers/:id/status", driverHandler.UpdateDriverStatus)
+
+				// ── Push notifications (promotions, demand alerts) ─────────
+				admin.POST("/notifications/send", notificationHandler.Send)
+				admin.GET("/notifications", notificationHandler.History)
+				admin.GET("/notifications/stats", notificationHandler.Stats)
 			}
 
 			user := protected.Group("/users")
@@ -506,6 +521,16 @@ func main() {
 				user.GET("/me", authHandler.GetProfile)
 				user.PUT("/profile", authHandler.UpdateProfile)
 				user.POST("/logout", authHandler.Logout)
+
+				// Push notification device token
+				user.POST("/device-token", notificationHandler.RegisterDeviceToken)
+				user.DELETE("/device-token", notificationHandler.UnregisterDeviceToken)
+
+				// Optional phone verification through Telegram
+				user.POST("/phone/telegram/start", authHandler.StartPhoneLink)
+				user.POST("/phone/telegram/send-code", authHandler.SendPhoneCode)
+				user.GET("/phone/status", authHandler.PhoneStatus)
+				user.POST("/phone/verify", authHandler.VerifyPhoneCode)
 
 				user.POST("/addresses", userHandler.AddAddress)
 				user.GET("/addresses", userHandler.GetAddresses)
@@ -660,4 +685,32 @@ func main() {
 		log.Fatalf("Server forced to shutdown: %v", err)
 	}
 	log.Println("Server exited properly")
+}
+
+// setupTelegram loads the bot username (for t.me links) and registers the
+// webhook. It retries because the server may start before the network is ready.
+func setupTelegram(tg *telegram.Client) {
+	baseURL := strings.TrimRight(os.Getenv("PUBLIC_BASE_URL"), "/")
+	secret := os.Getenv("TELEGRAM_WEBHOOK_SECRET")
+	if baseURL == "" || secret == "" {
+		log.Println("⚠️ PUBLIC_BASE_URL or TELEGRAM_WEBHOOK_SECRET missing – Telegram webhook not registered")
+		return
+	}
+
+	for attempt := 1; attempt <= 5; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		err := tg.LoadIdentity(ctx)
+		if err == nil {
+			err = tg.SetWebhook(ctx, baseURL+"/api/v1/telegram/webhook", secret)
+		}
+		cancel()
+
+		if err == nil {
+			log.Printf("✅ Telegram bot ready (@%s)", tg.Username())
+			return
+		}
+		log.Printf("⚠️ Telegram setup attempt %d failed: %v", attempt, err)
+		time.Sleep(time.Duration(attempt) * 3 * time.Second)
+	}
+	log.Println("❌ Telegram setup failed – Telegram verification will be unavailable until restart")
 }

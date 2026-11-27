@@ -10,6 +10,7 @@ import {
   Alert,
   Image,
   InteractionManager,
+  ActivityIndicator,
 } from "react-native";
 import Animated, {
   useSharedValue,
@@ -22,6 +23,10 @@ import { useTheme } from "../../context/ThemeContext";
 import { useAppState } from "../../context/AppStateContext";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { API_BASE_URL } from "../../utils/constants";
+import {
+  clearPendingVerification,
+  loadPendingVerification,
+} from "../../utils/pendingVerification";
 
 const { width: screenWidth } = Dimensions.get("window");
 
@@ -33,11 +38,41 @@ const EmailVerificationScreen: React.FC = () => {
   const styles = getStyles(colors);
   const router = useRouter();
   const params = useLocalSearchParams();
-  const { role, phone, email } = params as {
+  const routeParams = params as {
+    role?: "customer" | "driver";
+    phone?: string;
+    email?: string;
+  };
+  // Route params vanish if the OS kills the app while the user checks their
+  // inbox; the stored copy (see pendingVerification.ts) restores them.
+  const [restored, setRestored] = useState<{
     role: "customer" | "driver";
     phone: string;
     email: string;
-  };
+  } | null>(null);
+  const [restoreDone, setRestoreDone] = useState(Boolean(routeParams.email));
+  const role = (routeParams.role || restored?.role || "customer") as
+    | "customer"
+    | "driver";
+  const phone = routeParams.phone || restored?.phone || "";
+  const email = routeParams.email || restored?.email || "";
+
+  useEffect(() => {
+    if (routeParams.email) return;
+    let cancelled = false;
+    loadPendingVerification().then((value) => {
+      if (cancelled) return;
+      if (value) {
+        setRestored({ role: value.role, phone: value.phone, email: value.email });
+        setRestoreDone(true);
+      } else {
+        router.replace("/(auth)/welcome");
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const { dispatch } = useAppState();
 
   const [otp, setOtp] = useState<string[]>(new Array(6).fill(""));
@@ -141,6 +176,7 @@ const EmailVerificationScreen: React.FC = () => {
             await AsyncStorage.setItem("refreshToken", refreshToken);
           }
           await AsyncStorage.setItem("user", JSON.stringify(data.user));
+          await clearPendingVerification();
 
           dispatch({
             type: "LOGIN_SUCCESS",
@@ -158,11 +194,13 @@ const EmailVerificationScreen: React.FC = () => {
           // deferred until that's settled instead of firing in the same
           // tick.
           InteractionManager.runAfterInteractions(() => {
-            if (data.user.role === "driver" || role === "driver") {
-              router.replace(`/(driver)/dashboard`);
-            } else {
-              router.replace(`/(customer)/home`);
-            }
+            // Optional Telegram phone verification comes next; it can be skipped.
+            router.replace({
+              pathname: "/(auth)/phone-verification",
+              params: {
+                role: data.user.role === "driver" || role === "driver" ? "driver" : "customer",
+              },
+            });
           });
         } else {
           console.log("User doesn't exist, navigating to registration...");
@@ -230,9 +268,22 @@ const EmailVerificationScreen: React.FC = () => {
     transform: [{ translateX: shakeAnimation.value }],
   }));
 
+  const handleUseDifferentEmail = async () => {
+    await clearPendingVerification();
+    router.replace("/(auth)/welcome");
+  };
+
+  if (!restoreDone) {
+    return (
+      <View style={[styles.container, { justifyContent: "center" }]}>
+        <ActivityIndicator size='large' color={colors.primary} />
+      </View>
+    );
+  }
+
   return (
     <View style={styles.container}>
-      <StatusBar barStyle={isDark ? 'light-content' : 'dark-content'} backgroundColor={colors.background} />
+      <StatusBar barStyle={isDark ? 'light-content' : 'dark-content'} />
 
       <View style={styles.header}>
         <Image
@@ -306,6 +357,15 @@ const EmailVerificationScreen: React.FC = () => {
           {resendTimer === 0 && (
             <Text style={styles.resendLink}>Resend OTP</Text>
           )}
+        </Text>
+      </TouchableOpacity>
+
+      <TouchableOpacity
+        style={styles.resendButton}
+        onPress={handleUseDifferentEmail}
+      >
+        <Text style={styles.resendText}>
+          Wrong email? <Text style={styles.resendLink}>Start over</Text>
         </Text>
       </TouchableOpacity>
 

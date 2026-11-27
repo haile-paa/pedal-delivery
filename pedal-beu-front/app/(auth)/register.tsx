@@ -19,6 +19,7 @@ import { useLanguage } from "../../src/context/LanguageContext";
 import { authAPI } from "../../lib/api";
 import { LinearGradient } from "expo-linear-gradient";
 import { useAppState } from "../../src/context/AppStateContext";
+import { savePendingVerification } from "../../src/utils/pendingVerification";
 
 const RegisterScreen: React.FC = () => {
   const router = useRouter();
@@ -115,6 +116,14 @@ const RegisterScreen: React.FC = () => {
           router.replace(targetRoute);
           return;
         }
+
+        // Persist the step so closing/killing the app to read the email
+        // brings the user back to the code page instead of the welcome screen.
+        await savePendingVerification({
+          role,
+          phone: phoneNumber,
+          email: email.trim().toLowerCase(),
+        });
 
         router.push({
           pathname: "/(auth)/email-verification",

@@ -314,6 +314,11 @@ func (s *authService) Login(ctx context.Context, req *models.LoginRequest) (*mod
 
 // LoginWithOTP method (OTP-based login - for your new flow) - Changed back to 2 params
 func (s *authService) LoginWithOTP(ctx context.Context, phone string) (*models.User, *auth.TokenPair, error) {
+	// SECURITY: this method issues tokens without checking any code. It is kept only so the
+	// interface compiles; the HTTP route was removed. Use AuthFlow for verified sign-in.
+	if true {
+		return nil, nil, errors.New("OTP login is disabled")
+	}
 	// Normalize phone number
 	normalizedPhone := normalizePhone(phone)
 
@@ -387,6 +392,10 @@ func (s *authService) LoginWithOTP(ctx context.Context, phone string) (*models.U
 
 // LoginWithOTPByEmail method (OTP-based login via email — replaces LoginWithOTP as the active path)
 func (s *authService) LoginWithOTPByEmail(ctx context.Context, email string) (*models.User, *auth.TokenPair, error) {
+	// SECURITY: issues tokens without checking any code; disabled (see LoginWithOTP).
+	if true {
+		return nil, nil, errors.New("OTP login is disabled")
+	}
 	normalizedEmail := strings.ToLower(strings.TrimSpace(email))
 
 	// Try to find user first
@@ -521,8 +530,9 @@ func (s *authService) VerifyOTPByEmail(ctx context.Context, email, code string) 
 			return errors.New("user not found")
 		}
 
-		// Admin OTP verification logic (if needed)
-		return nil
+		// SECURITY: this used to return nil (code accepted) for every admin email, which let anyone
+		// reset an admin password. Admin resets now go through AuthFlow, which checks a real code.
+		return errors.New("verification failed")
 	}
 
 	// User OTP verification

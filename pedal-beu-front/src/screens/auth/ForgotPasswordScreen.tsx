@@ -10,6 +10,7 @@ import {
   KeyboardAvoidingView,
   Platform,
   ActivityIndicator,
+  Linking,
 } from "react-native";
 import { useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
@@ -33,7 +34,9 @@ const ForgotPasswordScreen: React.FC = () => {
   const styles = getStyles(colors);
   const router = useRouter();
 
+  const [channel, setChannel] = useState<"email" | "telegram">("email");
   const [email, setEmail] = useState("");
+  const [phone, setPhone] = useState("");
   const [loading, setLoading] = useState(false);
   // Guards against handleSendCode firing twice at once — same class of bug
   // (and same fix) as the double-submit crash fixed in WelcomeScreen's
@@ -51,13 +54,17 @@ const ForgotPasswordScreen: React.FC = () => {
 
     Keyboard.dismiss();
 
-    if (!email.trim()) {
-      Alert.alert("Error", "Please enter your email address");
-      return;
-    }
-
-    if (!validateEmail(email)) {
-      Alert.alert("Error", "Please enter a valid email address");
+    if (channel === "email") {
+      if (!email.trim()) {
+        Alert.alert("Error", "Please enter your email address");
+        return;
+      }
+      if (!validateEmail(email)) {
+        Alert.alert("Error", "Please enter a valid email address");
+        return;
+      }
+    } else if (phone.replace(/\D/g, "").length < 9) {
+      Alert.alert("Error", "Please enter a valid phone number");
       return;
     }
 
@@ -65,13 +72,40 @@ const ForgotPasswordScreen: React.FC = () => {
     setLoading(true);
 
     try {
-      const result = await authAPI.forgotPassword(email.trim());
+      const identifier = channel === "email" ? email.trim() : phone.trim();
+      const result = await authAPI.forgotPassword(identifier, channel);
 
       if (result.success) {
         router.push({
           pathname: "/(auth)/reset-password",
-          params: { email: email.trim() },
+          params: { identifier, channel },
         });
+      } else if (result.code === "telegram_not_linked" && result.telegramLink) {
+        // First time: the phone must be linked to the Pedal bot. The bot
+        // sends the reset code as soon as the number is shared.
+        const link = result.telegramLink;
+        Alert.alert(
+          "Connect Telegram",
+          "Open the Pedal Delivery bot in Telegram and tap “Share my phone number”. Your reset code will be sent there.",
+          [
+            { text: "Cancel", style: "cancel" },
+            {
+              text: "Open Telegram",
+              onPress: async () => {
+                try {
+                  await Linking.openURL(link);
+                } catch {
+                  Alert.alert("Error", "Could not open Telegram. Is it installed?");
+                  return;
+                }
+                router.push({
+                  pathname: "/(auth)/reset-password",
+                  params: { identifier, channel },
+                });
+              },
+            },
+          ],
+        );
       } else {
         Alert.alert("Error", result.error || "Failed to send reset code");
       }
@@ -103,30 +137,66 @@ const ForgotPasswordScreen: React.FC = () => {
 
         <Text style={styles.title}>Forgot Password?</Text>
         <Text style={styles.subtitle}>
-          Enter the email address on your account and we'll send you a
-          6-digit code to reset your password.
+          {channel === "email"
+            ? "Enter the email address on your account and we'll send you a 6-digit code to reset your password."
+            : "Enter the phone number on your account and we'll send a 6-digit code to your Telegram."}
         </Text>
 
+        <View style={styles.toggleRow}>
+          {(["email", "telegram"] as const).map((c) => (
+            <TouchableOpacity
+              key={c}
+              style={[styles.toggleChip, channel === c && styles.toggleChipActive]}
+              onPress={() => setChannel(c)}
+              disabled={loading}
+            >
+              <Text
+                style={[styles.toggleText, channel === c && styles.toggleTextActive]}
+              >
+                {c === "email" ? "Email" : "Telegram"}
+              </Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+
         <View style={styles.inputWrapper}>
-          <TextInput
-            style={styles.input}
-            placeholder='you@example.com'
-            placeholderTextColor={colors.gray400}
-            value={email}
-            onChangeText={setEmail}
-            keyboardType='email-address'
-            autoCapitalize='none'
-            autoCorrect={false}
-            editable={!loading}
-            returnKeyType='send'
-            onSubmitEditing={handleSendCode}
-          />
+          {channel === "email" ? (
+            <TextInput
+              style={styles.input}
+              placeholder='you@example.com'
+              placeholderTextColor={colors.gray400}
+              value={email}
+              onChangeText={setEmail}
+              keyboardType='email-address'
+              autoCapitalize='none'
+              autoCorrect={false}
+              editable={!loading}
+              returnKeyType='send'
+              onSubmitEditing={handleSendCode}
+            />
+          ) : (
+            <TextInput
+              style={styles.input}
+              placeholder='09XXXXXXXX'
+              placeholderTextColor={colors.gray400}
+              value={phone}
+              onChangeText={setPhone}
+              keyboardType='phone-pad'
+              editable={!loading}
+              returnKeyType='send'
+              onSubmitEditing={handleSendCode}
+            />
+          )}
         </View>
 
         <TouchableOpacity
-          style={[styles.button, (!email.trim() || loading) && styles.buttonDisabled]}
+          style={[
+            styles.button,
+            ((channel === "email" ? !email.trim() : !phone.trim()) || loading) &&
+              styles.buttonDisabled,
+          ]}
           onPress={handleSendCode}
-          disabled={!email.trim() || loading}
+          disabled={(channel === "email" ? !email.trim() : !phone.trim()) || loading}
         >
           <LinearGradient
             colors={["#667eea", "#764ba2"]}
@@ -243,6 +313,32 @@ const getStyles = (colors: any) =>
       color: "#fff",
       fontSize: 16,
       fontWeight: "700",
+    },
+    toggleRow: {
+      flexDirection: "row",
+      gap: 8,
+      justifyContent: "center",
+      marginBottom: 16,
+    },
+    toggleChip: {
+      paddingHorizontal: 20,
+      paddingVertical: 8,
+      borderRadius: 20,
+      borderWidth: 1,
+      borderColor: colors.gray200,
+      backgroundColor: colors.white,
+    },
+    toggleChipActive: {
+      backgroundColor: colors.primary,
+      borderColor: colors.primary,
+    },
+    toggleText: {
+      fontSize: 14,
+      fontWeight: "600",
+      color: colors.gray600,
+    },
+    toggleTextActive: {
+      color: "#fff",
     },
     linkButton: {
       marginTop: 20,

@@ -26,6 +26,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { API_BASE_URL } from "../../utils/constants";
 import { reverseGeocodeToAddress } from "../../utils/reverseGeocode";
 import { fetchWithTimeout, FetchTimeoutError } from "../../utils/fetchWithTimeout";
+import { alertNewOrderLocally } from "../../services/notifications.service";
 
 // Define the expected shape of a backend order (from REST or WebSocket)
 interface BackendOrder {
@@ -550,6 +551,7 @@ const AvailableOrdersScreen: React.FC = () => {
   const handleNewOrder = (data: BackendOrder) => {
     const order = mapBackendOrder(data);
     if (isStaleOrder(order.createdAt)) return;
+    alertNewOrderLocally(order.id, order.amount);
     // Calculate distance if driver location is available
     if (driverLocationRef.current) {
       const dist = calculateDistance(
@@ -1164,7 +1166,7 @@ const AvailableOrdersScreen: React.FC = () => {
 
   return (
     <View style={styles.container}>
-      <StatusBar barStyle={isDark ? 'light-content' : 'dark-content'} backgroundColor={colors.background} />
+      <StatusBar barStyle={isDark ? 'light-content' : 'dark-content'} />
 
       {/* Header */}
       <View style={styles.header}>

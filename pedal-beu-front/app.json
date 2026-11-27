@@ -2,8 +2,8 @@
   "expo": {
     "name": "Pedal Delivery",
     "slug": "pedal-beu-front",
-    "version": "1.0.0",
-    "orientation": "portrait",
+    "version": "1.1.0",
+    "orientation": "default",
     "icon": "./assets/images/icon.png",
     "scheme": "pedalbeufront",
     "userInterfaceStyle": "automatic",
@@ -25,7 +25,8 @@
         "android.permission.ACCESS_COARSE_LOCATION",
         "android.permission.ACCESS_FINE_LOCATION",
         "android.permission.CAMERA",
-        "android.permission.RECORD_AUDIO"
+        "android.permission.RECORD_AUDIO",
+        "android.permission.POST_NOTIFICATIONS"
       ],
       "adaptiveIcon": {
         "backgroundColor": "#FDF6E6",
@@ -71,6 +72,26 @@
         {
           "photosPermission": "Pedal Delivery needs photo library access so you can upload photos for your profile or documents.",
           "cameraPermission": "Pedal Delivery needs camera access so you can take photos for your profile or documents."
+        }
+      ],
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "enableProguardInReleaseBuilds": true,
+            "enableShrinkResourcesInReleaseBuilds": true
+          }
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/images/android-icon-monochrome.png",
+          "color": "#667eea",
+          "defaultChannel": "orders",
+          "sounds": [
+            "./assets/sounds/order_alert.wav"
+          ]
         }
       ]
     ],

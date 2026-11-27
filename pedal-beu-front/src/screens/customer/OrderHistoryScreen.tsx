@@ -219,7 +219,6 @@ const OrderHistoryScreen: React.FC = () => {
       <View style={styles.loadingContainer}>
         <StatusBar
           barStyle={isDark ? "light-content" : "dark-content"}
-          backgroundColor={colors.background}
         />
         <ActivityIndicator size='large' color={colors.primary} />
         <Text style={styles.loadingText}>{t("loadingOrders")}</Text>
@@ -231,7 +230,6 @@ const OrderHistoryScreen: React.FC = () => {
     <View style={styles.container}>
       <StatusBar
         barStyle={isDark ? "light-content" : "dark-content"}
-        backgroundColor={colors.background}
       />
 
       <ScrollView style={styles.scrollView}>

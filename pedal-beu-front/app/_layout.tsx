@@ -1,4 +1,5 @@
-import { Stack } from "expo-router";
+import React, { useEffect } from "react";
+import { Stack, useRouter } from "expo-router";
 import { enableScreens } from "react-native-screens";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { SafeAreaProvider } from "react-native-safe-area-context";
@@ -6,6 +7,12 @@ import { AppStateProvider } from "../src/context/AppStateContext";
 import { ThemeProvider, useTheme } from "../src/context/ThemeContext";
 import { LanguageProvider } from "../src/context/LanguageContext";
 import { StatusBar } from "expo-status-bar";
+import {
+  attachNotificationTapHandler,
+  configureNotificationHandler,
+} from "../src/services/notifications.service";
+
+configureNotificationHandler();
 
 // The adb logcat you sent nails this down exactly:
 //   java.lang.IllegalStateException: addViewAt: failed to insert view
@@ -43,12 +50,13 @@ enableScreens(false);
 
 function RootStack() {
   const { colors, isDark } = useTheme();
+  const router = useRouter();
+
+  useEffect(() => attachNotificationTapHandler(router), [router]);
+
   return (
     <>
-      <StatusBar
-        style={isDark ? "light" : "dark"}
-        backgroundColor={colors.background}
-      />
+      <StatusBar style={isDark ? "light" : "dark"} />
       <Stack
         screenOptions={{
           headerShown: false,

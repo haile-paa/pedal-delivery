@@ -8,6 +8,7 @@ import (
 
 	"github.com/haile-paa/pedal-delivery/internal/config"
 
+	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
 	"go.mongodb.org/mongo-driver/mongo/readpref"
@@ -37,10 +38,6 @@ func Connect() error {
 
 	clientOptions := options.Client().
 		ApplyURI(cfg.Database.URI).
-		// SetAuth(options.Credential{
-		// 	Username: "haileyesuseyasu_db_user",
-		// 	Password: "haile85",
-		// }).
 		SetMaxPoolSize(100).
 		SetMinPoolSize(10).
 		SetMaxConnIdleTime(30 * time.Minute)
@@ -59,6 +56,7 @@ func Connect() error {
 	database = client.Database(cfg.Database.Database)
 	initializeCollections()
 	createIndexes(ctx)
+	createVerificationIndexes(ctx)
 
 	log.Println("✅ MongoDB connected successfully")
 	return nil
@@ -216,4 +214,58 @@ func Disconnect() {
 		_ = client.Disconnect(ctx)
 		log.Println("MongoDB disconnected")
 	}
+}
+
+// Coll returns any collection by name. Used by the verification, Telegram and
+// push features, which keep their own collections.
+func Coll(name string) *mongo.Collection {
+	return database.Collection(name)
+}
+
+func createVerificationIndexes(ctx context.Context) {
+	ensure := func(col *mongo.Collection, label string, model mongo.IndexModel) {
+		if _, err := col.Indexes().CreateOne(ctx, model); err != nil {
+			log.Printf("⚠️  index %s: %v", label, err)
+		}
+	}
+
+	// TTL indexes: Mongo removes expired documents automatically.
+	ensure(Coll("otp_codes"), "otp_codes.expires_at", mongo.IndexModel{
+		Keys:    bson.D{{Key: "expires_at", Value: 1}},
+		Options: options.Index().SetExpireAfterSeconds(0),
+	})
+	ensure(Coll("pending_registrations"), "pending_registrations.expires_at", mongo.IndexModel{
+		Keys:    bson.D{{Key: "expires_at", Value: 1}},
+		Options: options.Index().SetExpireAfterSeconds(0),
+	})
+	ensure(Coll("pending_registrations"), "pending_registrations.email", mongo.IndexModel{
+		Keys:    bson.D{{Key: "email", Value: 1}},
+		Options: options.Index().SetUnique(true),
+	})
+	ensure(Coll("pending_registrations"), "pending_registrations.phone", mongo.IndexModel{
+		Keys: bson.D{{Key: "phone", Value: 1}},
+	})
+	ensure(Coll("telegram_link_tokens"), "telegram_link_tokens.expires_at", mongo.IndexModel{
+		Keys:    bson.D{{Key: "expires_at", Value: 1}},
+		Options: options.Index().SetExpireAfterSeconds(0),
+	})
+	ensure(Coll("telegram_link_tokens"), "telegram_link_tokens.chat_id", mongo.IndexModel{
+		Keys: bson.D{{Key: "chat_id", Value: 1}, {Key: "status", Value: 1}},
+	})
+	ensure(Coll("device_tokens"), "device_tokens.user_id", mongo.IndexModel{
+		Keys: bson.D{{Key: "user_id", Value: 1}},
+	})
+	ensure(Coll("device_tokens"), "device_tokens.role", mongo.IndexModel{
+		Keys: bson.D{{Key: "role", Value: 1}},
+	})
+	ensure(Coll("push_campaigns"), "push_campaigns.created_at", mongo.IndexModel{
+		Keys: bson.D{{Key: "created_at", Value: -1}},
+	})
+	// Lookups by email were collection scans before.
+	ensure(collections.Users, "users.email", mongo.IndexModel{
+		Keys: bson.D{{Key: "email", Value: 1}},
+	})
+	ensure(collections.Drivers, "drivers.is_online", mongo.IndexModel{
+		Keys: bson.D{{Key: "is_online", Value: 1}},
+	})
 }

@@ -444,7 +444,6 @@ const WelcomeScreen: React.FC = () => {
     <View style={styles.container}>
       <StatusBar
         barStyle={showPhoneScreen ? "dark-content" : "light-content"}
-        backgroundColor={showPhoneScreen ? "#f8fafc" : "#667eea"}
       />
 
       {transitioning ? (

@@ -720,7 +720,6 @@ const OrderTrackingScreen: React.FC = () => {
       <View style={styles.loadingContainer}>
         <StatusBar
           barStyle={isDark ? 'light-content' : 'dark-content'}
-          backgroundColor={colors.background}
         />
         <ActivityIndicator size='large' color={colors.primary} />
         <Text style={styles.loadingText}>{t("loadingOrderDetails")}</Text>
@@ -733,7 +732,6 @@ const OrderTrackingScreen: React.FC = () => {
       <View style={styles.errorContainer}>
         <StatusBar
           barStyle={isDark ? 'light-content' : 'dark-content'}
-          backgroundColor={colors.background}
         />
         <Ionicons name='alert-circle' size={64} color={colors.error} />
         <Text style={styles.errorTitle}>{t("somethingWentWrong")}</Text>
@@ -756,7 +754,6 @@ const OrderTrackingScreen: React.FC = () => {
       <View style={styles.container}>
         <StatusBar
           barStyle={isDark ? 'light-content' : 'dark-content'}
-          backgroundColor={colors.background}
         />
         <Stack.Screen options={{ title: t("orderCancelledTitle") }} />
         <View style={styles.centeredContent}>
@@ -783,7 +780,6 @@ const OrderTrackingScreen: React.FC = () => {
       <View style={styles.container}>
         <StatusBar
           barStyle={isDark ? 'light-content' : 'dark-content'}
-          backgroundColor={colors.background}
         />
         <Stack.Screen options={{ title: t("orderDeliveredTitleShort") }} />
         <View style={styles.centeredContent}>
@@ -845,7 +841,7 @@ const OrderTrackingScreen: React.FC = () => {
 
   return (
     <View style={styles.container}>
-      <StatusBar barStyle='light-content' backgroundColor={colors.primary} />
+      <StatusBar barStyle='light-content' />
       <Stack.Screen
         options={{
           title: t("trackOrder"),

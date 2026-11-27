@@ -6,6 +6,7 @@ import {
   FiTruck,
   FiBarChart2,
   FiSettings,
+  FiBell,
   FiLogOut,
   FiMenu,
   FiX,
@@ -21,6 +22,7 @@ const Sidebar: React.FC = () => {
     { path: "/restaurants", icon: FiShoppingBag, label: "Restaurants" },
     { path: "/drivers", icon: FiTruck, label: "Drivers" },
     { path: "/orders", icon: FiBarChart2, label: "Orders" },
+    { path: "/notifications", icon: FiBell, label: "Notifications" },
     { path: "/settings", icon: FiSettings, label: "Settings" },
   ];
 

@@ -31,6 +31,8 @@ type UserRepository interface {
 	DeleteAddress(ctx context.Context, userID, addressID primitive.ObjectID) error
 	GetAddresses(ctx context.Context, userID primitive.ObjectID) ([]models.Address, error)
 	UpdateFCMToken(ctx context.Context, userID primitive.ObjectID, token string) error
+	// DeleteUnverified removes a user only if they never verified (stale signup left by the old flow).
+	DeleteUnverified(ctx context.Context, id primitive.ObjectID) error
 	UpdateLastLogin(ctx context.Context, userID primitive.ObjectID) error
 	AddFavoriteRestaurant(ctx context.Context, userID, restaurantID primitive.ObjectID) error
 	RemoveFavoriteRestaurant(ctx context.Context, userID, restaurantID primitive.ObjectID) error
@@ -478,4 +480,9 @@ func (r *userRepository) GetFavoriteRestaurants(ctx context.Context, userID prim
 	}
 
 	return user.FavoriteRestaurants, nil
+}
+
+func (r *userRepository) DeleteUnverified(ctx context.Context, id primitive.ObjectID) error {
+	_, err := r.collection.DeleteOne(ctx, bson.M{"_id": id, "is_verified": false})
+	return err
 }

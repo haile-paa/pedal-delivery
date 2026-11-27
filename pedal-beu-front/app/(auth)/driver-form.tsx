@@ -142,7 +142,7 @@ const DriverFormScreen: React.FC = () => {
       style={styles.container}
       contentContainerStyle={styles.contentContainer}
     >
-      <StatusBar barStyle='dark-content' backgroundColor={colors.background} />
+      <StatusBar barStyle='dark-content' />
 
       <View style={styles.header}>
         <Text style={styles.title}>Driver Registration</Text>

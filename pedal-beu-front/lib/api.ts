@@ -332,32 +332,49 @@ export const authAPI = {
   // OTP to the account's email (matches backend's ForgotPasswordByEmail —
   // phone-based reset was disabled server-side in favor of email).
   forgotPassword: async (
-    email: string,
-  ): Promise<{ success: boolean; error?: string }> => {
+    identifier: string,
+    channel: "email" | "telegram" = "email",
+  ): Promise<{
+    success: boolean;
+    error?: string;
+    code?: string;
+    telegramLink?: string;
+    retryAfter?: number;
+  }> => {
     try {
-      await api.post("/auth/forgot-password", { email: email.trim() });
+      const body =
+        channel === "telegram"
+          ? { phone: identifier.trim(), channel }
+          : { email: identifier.trim(), channel };
+      await api.post("/auth/forgot-password", body);
       return { success: true };
     } catch (error: any) {
+      const data = error.response?.data;
       return {
         success: false,
         error:
-          error.response?.data?.error ||
-          "Failed to send reset code. Please try again.",
+          data?.error ||
+          (error.code === "ECONNABORTED"
+            ? "The server is taking too long. Please try again."
+            : "Failed to send reset code. Please try again."),
+        code: data?.code,
+        telegramLink: data?.telegram_link,
+        retryAfter: data?.retry_after,
       };
     }
   },
 
-  // Step 2 — verifies the OTP from that email and sets the new password.
-  // No tokens come back from this endpoint (see backend ResetPassword) —
-  // the person still signs in normally afterward with the new password.
+  // Step 2 — verifies the code and sets the new password. identifier is the
+  // same email (or phone, for Telegram resets) used in forgotPassword.
   resetPassword: async (
-    email: string,
+    identifier: string,
     otp: string,
     newPassword: string,
   ): Promise<{ success: boolean; error?: string }> => {
     try {
+      const idKey = identifier.includes("@") ? "email" : "phone";
       await api.post("/auth/reset-password", {
-        email: email.trim(),
+        [idKey]: identifier.trim(),
         otp: otp.trim(),
         new_password: newPassword,
       });
@@ -709,3 +726,69 @@ export const checkAuth = async (): Promise<{
 };
 
 export default api;
+
+// ── Optional phone verification through Telegram ───────────────────────
+export const phoneAPI = {
+  // Returns the t.me link that opens the Pedal bot.
+  start: async (): Promise<{ success: boolean; link?: string; error?: string }> => {
+    try {
+      const res = await api.post("/users/phone/telegram/start");
+      return { success: true, link: res.data.telegram_link };
+    } catch (error: any) {
+      return {
+        success: false,
+        error: error.response?.data?.error || "Could not start Telegram verification.",
+      };
+    }
+  },
+  status: async (): Promise<{ linked: boolean; verified: boolean } | null> => {
+    try {
+      const res = await api.get("/users/phone/status");
+      return { linked: !!res.data.linked, verified: !!res.data.verified };
+    } catch {
+      return null;
+    }
+  },
+  sendCode: async (): Promise<{ success: boolean; error?: string; retryAfter?: number }> => {
+    try {
+      await api.post("/users/phone/telegram/send-code");
+      return { success: true };
+    } catch (error: any) {
+      return {
+        success: false,
+        error: error.response?.data?.error || "Could not send the code.",
+        retryAfter: error.response?.data?.retry_after,
+      };
+    }
+  },
+  verify: async (code: string): Promise<{ success: boolean; error?: string }> => {
+    try {
+      await api.post("/users/phone/verify", { code: code.trim() });
+      return { success: true };
+    } catch (error: any) {
+      return {
+        success: false,
+        error: error.response?.data?.error || "Verification failed.",
+      };
+    }
+  },
+};
+
+// ── Push notification device token ─────────────────────────────────────
+export const deviceAPI = {
+  register: async (token: string, platform: string): Promise<boolean> => {
+    try {
+      await api.post("/users/device-token", { token, platform });
+      return true;
+    } catch {
+      return false;
+    }
+  },
+  unregister: async (token: string): Promise<void> => {
+    try {
+      await api.delete("/users/device-token", { data: { token } });
+    } catch {
+      // best effort: the server also prunes dead tokens
+    }
+  },
+};

@@ -16,6 +16,7 @@ import Drivers from "./pages/Drivers";
 import Orders from "./pages/Orders";
 // import Analytics from "./pages/Analytics";
 import Settings from "./pages/Settings";
+import Notifications from "./pages/Notifications";
 import Layout from "./components/Layout/Layout";
 import EditRestaurant from "./pages/EditRestaurant";
 
@@ -68,6 +69,7 @@ const App: React.FC = () => {
 
             <Route path='drivers' element={<Drivers />} />
             <Route path='orders' element={<Orders />} />
+            <Route path='notifications' element={<Notifications />} />
             {/* <Route path='analytics' element={<Analytics />} /> */}
             <Route path='settings' element={<Settings />} />
           </Route>

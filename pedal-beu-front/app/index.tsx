@@ -1,9 +1,28 @@
+import React, { useEffect, useState } from "react";
 import { Redirect } from "expo-router";
 import { View, ActivityIndicator } from "react-native";
+import {
+  loadPendingVerification,
+  PendingVerification,
+} from "../src/utils/pendingVerification";
 import { useAppState } from "../src/context/AppStateContext";
 
 export default function Index() {
   const { state } = useAppState();
+  const [pending, setPending] = useState<PendingVerification | null>(null);
+  const [pendingChecked, setPendingChecked] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    loadPendingVerification().then((value) => {
+      if (cancelled) return;
+      setPending(value);
+      setPendingChecked(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // AppStateContext's loadUser() effect restores the persisted session
   // (token + role + user) from AsyncStorage/backend on launch, and that
@@ -21,7 +40,7 @@ export default function Index() {
   // "addViewAt: failed to insert view ... already has a parent" crash.
   //
   // Waiting for isLoading to settle means we only ever issue ONE redirect.
-  if (state.auth.isLoading) {
+  if (state.auth.isLoading || !pendingChecked) {
     return (
       <View
         style={{
@@ -37,6 +56,22 @@ export default function Index() {
   }
 
   if (!state.auth.token) {
+    // The user registered but has not entered the email code yet: land on
+    // the verification page again rather than restarting from welcome.
+    if (pending) {
+      return (
+        <Redirect
+          href={{
+            pathname: "/(auth)/email-verification",
+            params: {
+              email: pending.email,
+              phone: pending.phone,
+              role: pending.role,
+            },
+          }}
+        />
+      );
+    }
     return <Redirect href='/(auth)/welcome' />;
   }
 

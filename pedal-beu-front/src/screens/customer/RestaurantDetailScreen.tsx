@@ -330,7 +330,7 @@ const RestaurantDetailScreen: React.FC = () => {
 
   return (
     <SafeAreaView style={styles.container}>
-      <StatusBar barStyle='light-content' backgroundColor={colors.primary} />
+      <StatusBar barStyle='light-content' />
 
       <View style={styles.header}>
         <TouchableOpacity

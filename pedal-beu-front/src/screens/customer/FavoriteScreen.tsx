@@ -67,7 +67,6 @@ const FavoritesScreen: React.FC = () => {
     <View style={styles.container}>
       <StatusBar
         barStyle={isDark ? "light-content" : "dark-content"}
-        backgroundColor={colors.white}
       />
 
       <View style={styles.header}>

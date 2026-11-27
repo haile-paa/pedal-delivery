@@ -166,6 +166,26 @@ export const orderAPI = {
 // Driver API – admin creates drivers with phone + username + password.
 // Phone is stored so customers can see it on the delivery tracking screen.
 // Driver logs into the app using username (or phone) + password.
+// ── Push notifications (promotions, driver demand alerts) ─────────────
+export type NotificationKind = "promotion" | "demand" | "announcement";
+export type NotificationAudience =
+  | "customers"
+  | "drivers"
+  | "online_drivers"
+  | "all";
+
+export const notificationAPI = {
+  send: (data: {
+    kind: NotificationKind;
+    audience: NotificationAudience;
+    title: string;
+    body: string;
+    area?: string;
+  }) => api.post("/admin/notifications/send", data),
+  history: () => api.get("/admin/notifications"),
+  stats: () => api.get("/admin/notifications/stats"),
+};
+
 export const driverAPI = {
   getAll: () => api.get("/admin/drivers"),
   getById: (id: string) => api.get(`/admin/drivers/${id}`),

@@ -17,6 +17,7 @@ import { useAppState } from "../../context/AppStateContext";
 import { useTheme } from "../../context/ThemeContext";
 import OnlineToggle from "../../components/driver/OnlineToggle";
 import OrderNotification from "../../components/driver/OrderNotification";
+import { alertNewOrderLocally } from "../../services/notifications.service";
 import FloatingActionButton from "../../components/ui/FloatingActionButton";
 import { useRouter } from "expo-router";
 import WebSocketService from "../../services/websocket.service";
@@ -299,6 +300,8 @@ const DriverDashboard: React.FC = () => {
   const handleNewOrder = (data: BackendOrder) => {
     const order = mapBackendToNotification(data);
     setNotifications((prev) => [order, ...prev.slice(0, 9)]);
+    // Sound + notification even if push is unavailable on this phone.
+    alertNewOrderLocally(order.id, Number(data?.total_amount?.total ?? 0));
   };
 
   const handleOrderCancelled = (data: { orderId: string }) => {
@@ -446,7 +449,7 @@ const DriverDashboard: React.FC = () => {
 
   return (
     <View style={styles.container}>
-      <StatusBar barStyle={isDark ? 'light-content' : 'dark-content'} backgroundColor={colors.background} />
+      <StatusBar barStyle={isDark ? 'light-content' : 'dark-content'} />
       <ScrollView style={styles.scrollView}>
         <View style={styles.header}>
           <Text style={styles.greeting}>

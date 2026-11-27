@@ -10,6 +10,7 @@ import {
   KeyboardAvoidingView,
   Platform,
   ActivityIndicator,
+  Linking,
 } from "react-native";
 import { useRouter, useLocalSearchParams } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
@@ -30,7 +31,17 @@ const ResetPasswordScreen: React.FC = () => {
   const styles = getStyles(colors);
   const router = useRouter();
   const params = useLocalSearchParams();
-  const { email } = params as { email: string };
+  // identifier = the email (channel "email") or phone number (channel "telegram")
+  // used on the previous screen. "email" is still accepted for older links.
+  const {
+    identifier: identifierParam,
+    email: legacyEmail,
+    channel: channelParam,
+  } = params as { identifier?: string; email?: string; channel?: string };
+  const email = identifierParam || legacyEmail || "";
+  const channel: "email" | "telegram" =
+    channelParam === "telegram" ? "telegram" : "email";
+  const via = channel === "telegram" ? "Telegram" : "email";
 
   const [otp, setOtp] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -50,7 +61,7 @@ const ResetPasswordScreen: React.FC = () => {
     Keyboard.dismiss();
 
     if (!otp.trim() || otp.trim().length !== 6) {
-      Alert.alert("Error", "Please enter the 6-digit code from your email");
+      Alert.alert("Error", `Please enter the 6-digit code from your ${via}`);
       return;
     }
 
@@ -98,9 +109,18 @@ const ResetPasswordScreen: React.FC = () => {
 
   const handleResend = async () => {
     if (!email) return;
-    const result = await authAPI.forgotPassword(email);
+    const result = await authAPI.forgotPassword(email, channel);
     if (result.success) {
-      Alert.alert("Code Sent", "A new code has been sent to your email.");
+      Alert.alert("Code Sent", `A new code has been sent to your ${via}.`);
+    } else if (result.code === "telegram_not_linked" && result.telegramLink) {
+      Alert.alert(
+        "Connect Telegram",
+        "Open the Pedal Delivery bot and tap “Share my phone number” to receive your code.",
+        [
+          { text: "Cancel", style: "cancel" },
+          { text: "Open Telegram", onPress: () => Linking.openURL(result.telegramLink as string) },
+        ],
+      );
     } else {
       Alert.alert("Error", result.error || "Failed to resend code");
     }
@@ -126,9 +146,14 @@ const ResetPasswordScreen: React.FC = () => {
 
         <Text style={styles.title}>Reset Password</Text>
         <Text style={styles.subtitle}>
-          Enter the 6-digit code sent to{" "}
-          <Text style={styles.emailText}>{email}</Text> and choose a new
-          password.
+          Enter the 6-digit code sent to your {via}
+          {channel === "email" ? (
+            <>
+              {" "}
+              (<Text style={styles.emailText}>{email}</Text>)
+            </>
+          ) : null}{" "}
+          and choose a new password.
         </Text>
 
         <View style={styles.inputWrapper}>

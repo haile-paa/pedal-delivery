@@ -14,6 +14,12 @@ import (
 
 type OrderHandler struct {
 	orderService services.OrderService
+	push         *services.PushService
+}
+
+// SetPushService enables background push notifications for new orders.
+func (h *OrderHandler) SetPushService(p *services.PushService) {
+	h.push = p
 }
 
 func NewOrderHandler(orderService services.OrderService) *OrderHandler {
@@ -169,6 +175,9 @@ func (h *OrderHandler) CreateOrder(c *gin.Context) {
 			Data: order,
 		})
 	}
+
+	// Real push notification (works when the driver app is in the background or closed).
+	h.push.NotifyNewOrder(order)
 
 	c.JSON(http.StatusCreated, order)
 }

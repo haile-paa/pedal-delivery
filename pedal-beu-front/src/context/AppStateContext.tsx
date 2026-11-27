@@ -22,6 +22,10 @@ import { restaurantAPI } from "../../lib/restaurant";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useRouter } from "expo-router";
 import WebSocketService from "../services/websocket.service";
+import {
+  registerForPushNotifications,
+  unregisterPushNotifications,
+} from "../services/notifications.service";
 
 // ----- Types (unchanged) -----
 
@@ -510,6 +514,13 @@ export const AppStateProvider: React.FC<{ children: ReactNode }> = ({
     loadUser();
   }, []);
 
+  // Register this phone for push notifications whenever someone is signed in.
+  useEffect(() => {
+    if (state.auth.token) {
+      registerForPushNotifications();
+    }
+  }, [state.auth.token]);
+
   // --- Actions ---
   const loadUserProfile = async () => {
     try {
@@ -748,6 +759,8 @@ export const AppStateProvider: React.FC<{ children: ReactNode }> = ({
     if (isLoggingOutRef.current) return;
     isLoggingOutRef.current = true;
     try {
+      // Stop pushes for this account on this phone (needs the token, so before logout).
+      await unregisterPushNotifications();
       await authAPI.logout();
     } catch (error) {
       logError("Error logging out:", error);

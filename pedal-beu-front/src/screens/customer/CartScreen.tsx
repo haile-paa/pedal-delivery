@@ -208,7 +208,6 @@ const CartScreen: React.FC = () => {
       <View style={styles.emptyContainer}>
         <StatusBar
           barStyle={isDark ? 'light-content' : 'dark-content'}
-          backgroundColor={colors.background}
         />
         <View style={styles.emptyContent}>
           <Text style={styles.emptyTitle}>{t("cartEmptyTitle")}</Text>
@@ -229,7 +228,7 @@ const CartScreen: React.FC = () => {
 
   return (
     <View style={styles.container}>
-      <StatusBar barStyle={isDark ? 'light-content' : 'dark-content'} backgroundColor={colors.background} />
+      <StatusBar barStyle={isDark ? 'light-content' : 'dark-content'} />
 
       <ScrollView style={styles.scrollView}>
         <View style={styles.header}>

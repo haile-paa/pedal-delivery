@@ -90,6 +90,10 @@ type User struct {
 	IsVerified  bool               `bson:"is_verified" json:"is_verified"`
 	OTP         *OTP               `bson:"otp,omitempty" json:"-"`
 	FCMToken    string             `bson:"fcm_token,omitempty" json:"-"`
+	// Optional phone verification through the Telegram bot.
+	PhoneVerified    bool       `bson:"phone_verified" json:"phone_verified"`
+	TelegramChatID   int64      `bson:"telegram_chat_id,omitempty" json:"-"`
+	TelegramLinkedAt *time.Time `bson:"telegram_linked_at,omitempty" json:"-"`
 	LastLoginAt *time.Time         `bson:"last_login_at,omitempty" json:"last_login_at,omitempty"`
 	// FavoriteRestaurants holds the IDs of restaurants this (customer) user
 	// has favorited. Only meaningful for role == "customer" but kept on the
@@ -364,15 +368,16 @@ type RefreshTokenRequest struct {
 }
 
 type ForgotPasswordRequest struct {
-	// Phone string `json:"phone" binding:"required"` // PHONE VERIFICATION (commented out — switched to email verification)
-	Phone string `json:"phone,omitempty"`
-	Email string `json:"email" binding:"required,email"`
+	// Provide either Email (code sent by email) or Phone (code sent through Telegram).
+	Email   string `json:"email" binding:"omitempty,email"`
+	Phone   string `json:"phone,omitempty"`
+	Channel string `json:"channel,omitempty"` // "email" (default) or "telegram"
 }
 
 type ResetPasswordRequest struct {
-	// Phone       string `json:"phone" binding:"required"` // PHONE VERIFICATION (commented out — switched to email verification)
+	// Email or Phone identifies the account (same value used in forgot-password).
+	Email       string `json:"email,omitempty"`
 	Phone       string `json:"phone,omitempty"`
-	Email       string `json:"email" binding:"required,email"`
 	OTP         string `json:"otp" binding:"required"`
 	NewPassword string `json:"new_password" binding:"required,min=6"`
 }

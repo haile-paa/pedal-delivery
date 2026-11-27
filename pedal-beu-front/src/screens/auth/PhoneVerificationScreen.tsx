@@ -1,443 +1,332 @@
-import React, { useState, useRef, useEffect } from "react";
+// pedal-beu-front/src/screens/auth/PhoneVerificationScreen.tsx
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   View,
   Text,
   StyleSheet,
   TextInput,
   TouchableOpacity,
-  Dimensions,
-  StatusBar,
   Alert,
-  Image,
-  InteractionManager,
+  Linking,
+  ActivityIndicator,
+  AppState,
 } from "react-native";
-import Animated, {
-  useSharedValue,
-  useAnimatedStyle,
-  withSequence,
-  withTiming,
-} from "react-native-reanimated";
 import { useRouter, useLocalSearchParams } from "expo-router";
+import { Ionicons } from "@expo/vector-icons";
 import { useTheme } from "../../context/ThemeContext";
-import { useAppState } from "../../context/AppStateContext";
-import AsyncStorage from "@react-native-async-storage/async-storage";
-import { API_BASE_URL } from "../../utils/constants";
+import { phoneAPI } from "../../../lib/api";
 
-const { width: screenWidth } = Dimensions.get("window");
+// OPTIONAL step shown right after email verification. The person links their
+// phone number to the Pedal Telegram bot (Telegram confirms the number), the
+// bot sends a 6-digit code, and they enter it here. It can always be skipped.
+//
+// Kept free of Reanimated on purpose (see the Fabric notes in WelcomeScreen):
+// this screen navigates away as soon as it is done.
+
+type Step = "intro" | "waiting" | "code" | "done";
+
+const POLL_INTERVAL_MS = 3000;
+const POLL_MAX_MS = 5 * 60 * 1000;
+const RESEND_SECONDS = 30;
 
 const PhoneVerificationScreen: React.FC = () => {
-  const { colors, isDark } = useTheme();
+  const { colors } = useTheme();
   const styles = getStyles(colors);
   const router = useRouter();
-  const params = useLocalSearchParams();
-  const { role, phone } = params as {
-    role: "customer" | "driver";
-    phone: string;
-  };
-  const { dispatch } = useAppState();
+  const { role } = useLocalSearchParams() as { role?: "customer" | "driver" };
 
-  const [otp, setOtp] = useState<string[]>(new Array(6).fill(""));
-  const [loading, setLoading] = useState(false);
+  const [step, setStep] = useState<Step>("intro");
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [resendTimer, setResendTimer] = useState(0);
-  const inputRefs = useRef<TextInput[]>([]);
-  const shakeAnimation = useSharedValue(0);
+  const [resendIn, setResendIn] = useState(0);
+
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollStartRef = useRef(0);
+  const finishedRef = useRef(false);
+
+  const goHome = useCallback(() => {
+    if (finishedRef.current) return;
+    finishedRef.current = true;
+    router.replace(role === "driver" ? "/(driver)/dashboard" : "/(customer)/home");
+  }, [router, role]);
+
+  const stopPolling = () => {
+    if (pollRef.current) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
+    }
+  };
+
+  useEffect(() => stopPolling, []);
 
   useEffect(() => {
-    let interval: number | null = null;
-    if (resendTimer > 0) {
-      interval = setInterval(() => {
-        setResendTimer((prev) => prev - 1);
-      }, 1000);
+    if (resendIn <= 0) return;
+    const t = setTimeout(() => setResendIn((s) => s - 1), 1000);
+    return () => clearTimeout(t);
+  }, [resendIn]);
+
+  const checkStatus = useCallback(async () => {
+    const status = await phoneAPI.status();
+    if (!status) return;
+    if (status.verified) {
+      stopPolling();
+      setStep("done");
+    } else if (status.linked) {
+      stopPolling();
+      setStep("code");
+      setResendIn(RESEND_SECONDS); // the bot just sent the first code
     }
-    return () => {
-      if (interval !== null) clearInterval(interval);
-    };
-  }, [resendTimer]);
+  }, []);
 
-  const triggerShake = () => {
-    shakeAnimation.value = withSequence(
-      withTiming(10, { duration: 50 }),
-      withTiming(-10, { duration: 50 }),
-      withTiming(10, { duration: 50 }),
-      withTiming(0, { duration: 50 }),
-    );
-  };
+  const startPolling = useCallback(() => {
+    stopPolling();
+    pollStartRef.current = Date.now();
+    pollRef.current = setInterval(() => {
+      if (Date.now() - pollStartRef.current > POLL_MAX_MS) {
+        stopPolling();
+        setStep("intro");
+        setError("Telegram link timed out. Please try again.");
+        return;
+      }
+      checkStatus();
+    }, POLL_INTERVAL_MS);
+  }, [checkStatus]);
 
-  const handleOtpChange = (text: string, index: number) => {
-    if (text.length > 1) {
-      const pastedOtp = text.split("").slice(0, 6);
-      const newOtp = [...otp];
-      pastedOtp.forEach((char, idx) => {
-        if (index + idx < 6) newOtp[index + idx] = char;
-      });
-      setOtp(newOtp);
-      const nextIndex = index + pastedOtp.length;
-      if (nextIndex < 6) inputRefs.current[nextIndex]?.focus();
-      return;
-    }
+  // Check immediately when the person comes back from Telegram.
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (state) => {
+      if (state === "active" && step === "waiting") checkStatus();
+    });
+    return () => sub.remove();
+  }, [step, checkStatus]);
 
-    const newOtp = [...otp];
-    newOtp[index] = text;
-    setOtp(newOtp);
-    if (text && index < 5) inputRefs.current[index + 1]?.focus();
-  };
-
-  const handleKeyPress = (e: any, index: number) => {
-    if (e.nativeEvent.key === "Backspace" && !otp[index] && index > 0) {
-      inputRefs.current[index - 1]?.focus();
-    }
-  };
-
-  const handleVerifyOtp = async () => {
-    const otpString = otp.join("");
-    if (otpString.length !== 6) {
-      setError("Please enter the 6-digit OTP");
-      triggerShake();
-      return;
-    }
-
-    setLoading(true);
+  const handleStart = async () => {
+    if (busy) return;
+    setBusy(true);
     setError(null);
 
+    const result = await phoneAPI.start();
+    if (!result.success || !result.link) {
+      setBusy(false);
+      setError(result.error || "Could not start Telegram verification.");
+      return;
+    }
+
     try {
-      const res = await fetch(`${API_BASE_URL}/auth/verify-otp`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          phone,
-          code: otpString,
-          role: role,
-        }),
-      });
-
-      const data = await res.json();
-
-      if (res.ok) {
-        console.log("OTP verified successfully. exists:", data.exists);
-
-        if (data.exists) {
-          console.log("User exists, logging in automatically...");
-
-          // ✅ Use camelCase property names as returned by backend
-          const { accessToken, refreshToken } = data.tokens || {};
-
-          if (!accessToken) {
-            console.error("No access token received from server");
-            setError("Authentication failed. Please try again.");
-            return;
-          }
-
-          // Store tokens
-          await AsyncStorage.setItem("accessToken", accessToken);
-          if (refreshToken) {
-            await AsyncStorage.setItem("refreshToken", refreshToken);
-          }
-          await AsyncStorage.setItem("user", JSON.stringify(data.user));
-
-          dispatch({
-            type: "LOGIN_SUCCESS",
-            payload: {
-              user: data.user,
-              token: accessToken,
-              role: data.user.role || role,
-            },
-          });
-
-          // Same Fabric mounting-race class fixed via InteractionManager
-          // elsewhere in this app (WelcomeScreen.handleSignIn,
-          // AppStateContext.logout): dispatch(LOGIN_SUCCESS) re-renders
-          // this screen's tree, so the navigator-stack swap below is
-          // deferred until that's settled instead of firing in the same
-          // tick.
-          InteractionManager.runAfterInteractions(() => {
-            if (data.user.role === "driver" || role === "driver") {
-              router.replace(`/(driver)/dashboard`);
-            } else {
-              router.replace(`/(customer)/home`);
-            }
-          });
-        } else {
-          console.log("User doesn't exist, navigating to registration...");
-          router.push({
-            pathname: "/(auth)/register",
-            params: { phone, role },
-          });
-        }
-      } else {
-        setError(data.message || data.error || "Invalid OTP");
-        triggerShake();
-      }
-    } catch (err: any) {
-      console.error("Fetch error during OTP verification:", err);
-      setError("Verification failed. Please try again.");
-      triggerShake();
+      await Linking.openURL(result.link);
+      setStep("waiting");
+      startPolling();
+    } catch {
+      setError("Could not open Telegram. Is it installed?");
     } finally {
-      setLoading(false);
+      setBusy(false);
     }
   };
 
-  const handleResendOtp = async () => {
-    if (resendTimer > 0) return;
-
-    try {
-      const res = await fetch(`${API_BASE_URL}/auth/send-otp`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          phone,
-          role,
-        }),
-      });
-
-      const data = await res.json();
-      if (res.ok) {
-        if (data.otp) {
-          Alert.alert("OTP Sent Successfully", `Your OTP is: ${data.otp}`, [
-            {
-              text: "OK",
-              onPress: () => {
-                const otpDigits = data.otp.split("");
-                if (otpDigits.length === 6) {
-                  setOtp(otpDigits);
-                  setTimeout(() => {
-                    inputRefs.current[0]?.focus();
-                  }, 100);
-                }
-              },
-            },
-          ]);
-        } else {
-          Alert.alert("Success", "OTP resent successfully!");
-        }
-        setResendTimer(30);
-      } else {
-        Alert.alert(
-          "Error",
-          data.message || data.error || "Failed to resend OTP",
-        );
-      }
-    } catch (err) {
-      Alert.alert("Error", "Server error. Please try again.");
+  const handleVerify = async () => {
+    if (busy) return;
+    if (code.length !== 6) {
+      setError("Enter the 6-digit code from Telegram");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    const result = await phoneAPI.verify(code);
+    setBusy(false);
+    if (result.success) {
+      setStep("done");
+    } else {
+      setError(result.error || "Incorrect code");
     }
   };
 
-  const handleShowOtpAgain = () => {
-    Alert.alert(
-      "Get OTP Again",
-      "Would you like to see the OTP again? This will resend a new OTP.",
-      [
-        { text: "Cancel", style: "cancel" },
-        { text: "Resend & Show", onPress: handleResendOtp },
-      ],
-    );
+  const handleResend = async () => {
+    if (busy || resendIn > 0) return;
+    setBusy(true);
+    const result = await phoneAPI.sendCode();
+    setBusy(false);
+    if (result.success) {
+      setError(null);
+      setResendIn(RESEND_SECONDS);
+    } else {
+      if (result.retryAfter) setResendIn(result.retryAfter);
+      setError(result.error || "Could not send the code.");
+    }
   };
 
-  const animatedStyle = useAnimatedStyle(() => ({
-    transform: [{ translateX: shakeAnimation.value }],
-  }));
+  const confirmSkip = () => {
+    stopPolling();
+    goHome();
+  };
 
   return (
     <View style={styles.container}>
-      <StatusBar barStyle={isDark ? 'light-content' : 'dark-content'} backgroundColor={colors.background} />
+      <View style={styles.content}>
+        <View style={styles.iconCircle}>
+          <Ionicons
+            name={step === "done" ? "checkmark-circle" : "paper-plane-outline"}
+            size={34}
+            color={step === "done" ? colors.success ?? colors.primary : colors.primary}
+          />
+        </View>
 
-      <View style={styles.header}>
-        <Image
-          source={require("../../../assets/images/otp-verification.png")}
-          style={styles.animation}
-        />
-        <Text style={styles.title}>Verify Your Phone</Text>
-        <Text style={styles.subtitle}>
-          We've sent a 6-digit OTP to your phone number
-        </Text>
-        <Text style={styles.phoneNumberText}>Phone: +251 {phone}</Text>
-        <Text style={styles.roleText}>
-          {role === "driver" ? "Driver" : "Customer"}
-        </Text>
+        {step === "intro" && (
+          <>
+            <Text style={styles.title}>Verify your phone</Text>
+            <Text style={styles.subtitle}>
+              Optional. Confirm your phone number with Telegram so you can
+              reset your password there too. You can do this later.
+            </Text>
+            <TouchableOpacity style={styles.button} onPress={handleStart} disabled={busy}>
+              {busy ? (
+                <ActivityIndicator color='#fff' />
+              ) : (
+                <Text style={styles.buttonText}>Verify with Telegram</Text>
+              )}
+            </TouchableOpacity>
+          </>
+        )}
 
-        <TouchableOpacity onPress={handleShowOtpAgain}>
-          <Text style={styles.helpText}>
-            If you didn't get the OTP, click here
-          </Text>
-        </TouchableOpacity>
+        {step === "waiting" && (
+          <>
+            <Text style={styles.title}>Open Telegram</Text>
+            <Text style={styles.subtitle}>
+              In the Pedal Delivery bot, tap “Share my phone number”. We'll
+              continue automatically.
+            </Text>
+            <ActivityIndicator color={colors.primary} style={{ marginVertical: 16 }} />
+            <TouchableOpacity onPress={handleStart} disabled={busy}>
+              <Text style={styles.linkText}>Open Telegram again</Text>
+            </TouchableOpacity>
+          </>
+        )}
+
+        {step === "code" && (
+          <>
+            <Text style={styles.title}>Enter the code</Text>
+            <Text style={styles.subtitle}>
+              We sent a 6-digit code to your Telegram chat with the bot.
+            </Text>
+            <View style={styles.inputWrapper}>
+              <TextInput
+                style={styles.input}
+                placeholder='6-digit code'
+                placeholderTextColor={colors.gray400}
+                value={code}
+                onChangeText={(t) => setCode(t.replace(/[^0-9]/g, ""))}
+                keyboardType='number-pad'
+                maxLength={6}
+                editable={!busy}
+                onSubmitEditing={handleVerify}
+              />
+            </View>
+            <TouchableOpacity style={styles.button} onPress={handleVerify} disabled={busy}>
+              {busy ? (
+                <ActivityIndicator color='#fff' />
+              ) : (
+                <Text style={styles.buttonText}>Verify</Text>
+              )}
+            </TouchableOpacity>
+            <TouchableOpacity onPress={handleResend} disabled={busy || resendIn > 0}>
+              <Text style={[styles.linkText, resendIn > 0 && { opacity: 0.5 }]}>
+                {resendIn > 0 ? `Resend code in ${resendIn}s` : "Resend code"}
+              </Text>
+            </TouchableOpacity>
+          </>
+        )}
+
+        {step === "done" && (
+          <>
+            <Text style={styles.title}>Phone verified</Text>
+            <Text style={styles.subtitle}>Thanks! Your phone number is confirmed.</Text>
+            <TouchableOpacity style={styles.button} onPress={goHome}>
+              <Text style={styles.buttonText}>Continue</Text>
+            </TouchableOpacity>
+          </>
+        )}
+
+        {error && <Text style={styles.error}>{error}</Text>}
       </View>
 
-      <Animated.View style={[styles.otpContainer, animatedStyle]}>
-        {otp.map((digit, index) => (
-          <TextInput
-            key={index}
-            ref={(ref) => {
-              if (ref) inputRefs.current[index] = ref;
-            }}
-            style={[
-              styles.otpInput,
-              digit && styles.otpInputFilled,
-              error && styles.otpInputError,
-            ]}
-            value={digit}
-            onChangeText={(text) => handleOtpChange(text, index)}
-            onKeyPress={(e) => handleKeyPress(e, index)}
-            keyboardType='number-pad'
-            maxLength={1}
-            selectTextOnFocus
-            autoFocus={index === 0}
-          />
-        ))}
-      </Animated.View>
-
-      {error && <Text style={styles.errorText}>{error}</Text>}
-
-      <TouchableOpacity
-        style={[
-          styles.verifyButton,
-          (loading || otp.join("").length !== 6) && styles.verifyButtonDisabled,
-        ]}
-        onPress={handleVerifyOtp}
-        disabled={loading || otp.join("").length !== 6}
-      >
-        <Text style={styles.verifyButtonText}>
-          {loading ? "Verifying..." : "Verify OTP"}
-        </Text>
-      </TouchableOpacity>
-
-      <TouchableOpacity
-        style={styles.resendButton}
-        onPress={handleResendOtp}
-        disabled={resendTimer > 0}
-      >
-        <Text style={styles.resendText}>
-          {resendTimer > 0
-            ? `Resend OTP in ${resendTimer}s`
-            : "Didn't receive code? "}
-          {resendTimer === 0 && (
-            <Text style={styles.resendLink}>Resend OTP</Text>
-          )}
-        </Text>
-      </TouchableOpacity>
-
-      <Text style={styles.registrationNote}>
-        {role === "customer"
-          ? "If this is your first time, you'll complete registration after verification"
-          : "Drivers must be registered by manager before using this app"}
-      </Text>
+      {step !== "done" && (
+        <TouchableOpacity style={styles.skip} onPress={confirmSkip}>
+          <Text style={styles.skipText}>Skip for now</Text>
+        </TouchableOpacity>
+      )}
     </View>
   );
 };
 
 const getStyles = (colors: any) =>
   StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: colors.background,
-    paddingHorizontal: 24,
-    paddingTop: 60,
-  },
-  header: {
-    alignItems: "center",
-    marginBottom: 40,
-  },
-  animation: {
-    width: 150,
-    height: 150,
-    marginBottom: 20,
-  },
-  title: {
-    fontSize: 24,
-    fontWeight: "bold",
-    color: colors.gray900,
-    marginBottom: 8,
-  },
-  subtitle: {
-    fontSize: 16,
-    color: colors.gray600,
-    textAlign: "center",
-    lineHeight: 24,
-    marginBottom: 8,
-  },
-  phoneNumberText: {
-    fontSize: 16,
-    fontWeight: "600",
-    color: colors.primary,
-    marginTop: 8,
-  },
-  roleText: {
-    fontSize: 14,
-    color: colors.gray500,
-    marginTop: 4,
-  },
-  helpText: {
-    fontSize: 14,
-    color: colors.primary,
-    marginTop: 12,
-    textDecorationLine: "underline",
-    padding: 8,
-    backgroundColor: colors.primary + "10",
-    borderRadius: 8,
-  },
-  otpContainer: {
-    flexDirection: "row",
-    justifyContent: "space-between",
-    marginBottom: 24,
-  },
-  otpInput: {
-    width: 50,
-    height: 50,
-    borderWidth: 2,
-    borderColor: colors.gray300,
-    borderRadius: 12,
-    textAlign: "center",
-    fontSize: 18,
-    fontWeight: "bold",
-    color: colors.gray900,
-    backgroundColor: colors.white,
-  },
-  otpInputFilled: {
-    borderColor: colors.primary,
-    backgroundColor: colors.primary + "10",
-  },
-  otpInputError: {
-    borderColor: colors.error,
-  },
-  errorText: {
-    color: colors.error,
-    fontSize: 14,
-    textAlign: "center",
-    marginBottom: 16,
-  },
-  verifyButton: {
-    backgroundColor: colors.primary,
-    paddingVertical: 16,
-    borderRadius: 12,
-    alignItems: "center",
-    marginBottom: 16,
-  },
-  verifyButtonDisabled: {
-    opacity: 0.6,
-  },
-  verifyButtonText: {
-    color: colors.white,
-    fontSize: 16,
-    fontWeight: "600",
-  },
-  resendButton: {
-    alignItems: "center",
-    marginBottom: 20,
-  },
-  resendText: {
-    color: colors.gray600,
-    fontSize: 14,
-  },
-  resendLink: {
-    color: colors.primary,
-    fontWeight: "600",
-  },
-  registrationNote: {
-    fontSize: 14,
-    color: colors.gray500,
-    textAlign: "center",
-    fontStyle: "italic",
-    marginTop: 20,
-  },
-});
+    container: { flex: 1, backgroundColor: colors.background },
+    content: { flex: 1, justifyContent: "center", paddingHorizontal: 24 },
+    iconCircle: {
+      alignSelf: "center",
+      width: 76,
+      height: 76,
+      borderRadius: 38,
+      backgroundColor: colors.gray50,
+      justifyContent: "center",
+      alignItems: "center",
+      marginBottom: 24,
+    },
+    title: {
+      fontSize: 26,
+      fontWeight: "800",
+      color: colors.gray900,
+      textAlign: "center",
+      marginBottom: 12,
+    },
+    subtitle: {
+      fontSize: 14,
+      color: colors.gray600,
+      textAlign: "center",
+      lineHeight: 20,
+      marginBottom: 28,
+      paddingHorizontal: 8,
+    },
+    inputWrapper: {
+      backgroundColor: colors.white,
+      borderRadius: 16,
+      paddingHorizontal: 16,
+      height: 60,
+      justifyContent: "center",
+      borderWidth: 1,
+      borderColor: colors.gray200,
+      marginBottom: 20,
+    },
+    input: {
+      fontSize: 22,
+      letterSpacing: 6,
+      textAlign: "center",
+      color: colors.gray900,
+      padding: 0,
+    },
+    button: {
+      height: 56,
+      borderRadius: 16,
+      backgroundColor: colors.primary,
+      justifyContent: "center",
+      alignItems: "center",
+      marginBottom: 16,
+    },
+    buttonText: { color: "#fff", fontSize: 16, fontWeight: "700" },
+    linkText: {
+      color: colors.primary,
+      fontSize: 14,
+      fontWeight: "600",
+      textAlign: "center",
+    },
+    error: {
+      color: "#d32f2f",
+      textAlign: "center",
+      marginTop: 16,
+      fontSize: 13,
+    },
+    skip: { paddingVertical: 24, alignItems: "center" },
+    skipText: { color: colors.gray600, fontSize: 15, fontWeight: "600" },
+  });
 
 export default PhoneVerificationScreen;

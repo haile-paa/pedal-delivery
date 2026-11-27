@@ -1,0 +1,597 @@
+// internal/services/auth_flow.go
+package services
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+
+	"github.com/haile-paa/pedal-delivery/internal/models"
+	"github.com/haile-paa/pedal-delivery/internal/repositories"
+	"github.com/haile-paa/pedal-delivery/pkg/auth"
+	"github.com/haile-paa/pedal-delivery/pkg/email"
+	"github.com/haile-paa/pedal-delivery/pkg/telegram"
+
+	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/bson/primitive"
+	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
+)
+
+const (
+	pendingTTL   = 24 * time.Hour
+	linkTokenTTL = 15 * time.Minute
+
+	purposeSignup = "signup"
+	purposeReset  = "reset"
+	purposePhone  = "phone"
+)
+
+var (
+	ErrPhoneTaken      = errors.New("phone number already registered")
+	ErrEmailTaken      = errors.New("email already registered")
+	ErrNoPending       = errors.New("no pending registration found for this email. Please register again")
+	ErrDeliveryFailed  = errors.New("we could not send the code right now. Please try again in a moment")
+	ErrTelegramOff     = errors.New("telegram verification is not available right now")
+	ErrNotLinked       = errors.New("telegram is not linked to this account yet")
+	ErrAlreadyVerified = errors.New("phone number is already verified")
+	ErrInvalidRole     = errors.New("invalid role")
+)
+
+// TelegramLinkRequired is returned when a code must go through Telegram but the
+// phone has not been linked to the bot yet. DeepLink opens the bot in Telegram.
+type TelegramLinkRequired struct {
+	DeepLink string
+}
+
+func (e *TelegramLinkRequired) Error() string {
+	return "link your phone to the Pedal Telegram bot first"
+}
+
+type RegistrationInput struct {
+	Email     string
+	Phone     string
+	FirstName string
+	Username  string
+	Password  string
+	Role      string
+}
+
+// AuthFlow owns the multi-step flows: signup verification, password reset and
+// optional Telegram phone verification.
+type AuthFlow struct {
+	otp         *OTPService
+	users       repositories.UserRepository
+	admins      repositories.AdminRepository
+	pending     *mongo.Collection
+	links       *mongo.Collection
+	linkTokens  *mongo.Collection
+	emailClient *email.Client
+	tg          *telegram.Client
+}
+
+func NewAuthFlow(
+	otp *OTPService,
+	users repositories.UserRepository,
+	admins repositories.AdminRepository,
+	pending, links, linkTokens *mongo.Collection,
+	emailClient *email.Client,
+	tg *telegram.Client,
+) *AuthFlow {
+	return &AuthFlow{
+		otp: otp, users: users, admins: admins,
+		pending: pending, links: links, linkTokens: linkTokens,
+		emailClient: emailClient, tg: tg,
+	}
+}
+
+func cleanEmail(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+
+// ---------------------------------------------------------------------------
+// Signup: nothing is written to `users` until the email code is verified.
+// ---------------------------------------------------------------------------
+
+func (f *AuthFlow) StartRegistration(ctx context.Context, in RegistrationInput) (*models.PendingRegistration, error) {
+	if in.Role != "customer" && in.Role != "driver" {
+		return nil, ErrInvalidRole
+	}
+
+	mail := cleanEmail(in.Email)
+	phone := normalizePhone(in.Phone)
+
+	if err := f.ensureFree(ctx, phone, mail); err != nil {
+		return nil, err
+	}
+
+	hash, err := auth.HashPassword(in.Password)
+	if err != nil {
+		return nil, fmt.Errorf("failed to process password: %w", err)
+	}
+
+	now := time.Now()
+	doc := models.PendingRegistration{
+		Email:        mail,
+		Phone:        phone,
+		FirstName:    strings.TrimSpace(in.FirstName),
+		Username:     strings.TrimSpace(in.Username),
+		PasswordHash: hash,
+		Role:         in.Role,
+		CreatedAt:    now,
+		ExpiresAt:    now.Add(pendingTTL),
+	}
+
+	// A different email can't hold the same phone while pending.
+	if _, err := f.pending.DeleteMany(ctx, bson.M{"phone": phone, "email": bson.M{"$ne": mail}}); err != nil {
+		return nil, err
+	}
+	if _, err := f.pending.ReplaceOne(ctx, bson.M{"email": mail}, doc, options.Replace().SetUpsert(true)); err != nil {
+		return nil, err
+	}
+
+	if err := f.sendSignupCode(ctx, mail); err != nil {
+		return &doc, err
+	}
+	return &doc, nil
+}
+
+// ensureFree rejects real (verified) accounts and silently clears leftovers
+// from the old flow that never verified, which is what blocked re-registration.
+func (f *AuthFlow) ensureFree(ctx context.Context, phone, mail string) error {
+	if u, err := f.users.FindByPhone(ctx, phone); err == nil && u != nil {
+		if u.IsVerified {
+			return ErrPhoneTaken
+		}
+		_ = f.users.DeleteUnverified(ctx, u.ID)
+	}
+	if u, err := f.users.FindByEmail(ctx, mail); err == nil && u != nil {
+		if u.IsVerified {
+			return ErrEmailTaken
+		}
+		_ = f.users.DeleteUnverified(ctx, u.ID)
+	}
+	if a, err := f.admins.FindByPhone(ctx, phone); err == nil && a != nil {
+		return ErrPhoneTaken
+	}
+	if a, err := f.admins.FindByEmail(ctx, mail); err == nil && a != nil {
+		return ErrEmailTaken
+	}
+	return nil
+}
+
+func (f *AuthFlow) sendSignupCode(ctx context.Context, mail string) error {
+	code, err := f.otp.Issue(ctx, purposeSignup, mail)
+	if err != nil {
+		return err
+	}
+	if f.emailClient == nil {
+		f.otp.Cancel(ctx, purposeSignup, mail)
+		log.Println("⚠️ email client not configured; cannot send signup code")
+		return ErrDeliveryFailed
+	}
+	if _, err := f.emailClient.SendOTPEmail(mail, code); err != nil {
+		f.otp.Cancel(ctx, purposeSignup, mail)
+		log.Printf("❌ signup email failed for %s: %v", mail, err)
+		return ErrDeliveryFailed
+	}
+	return nil
+}
+
+// ResendSignupCode re-sends the code for a signup that is still pending.
+func (f *AuthFlow) ResendSignupCode(ctx context.Context, mail string) error {
+	mail = cleanEmail(mail)
+	n, err := f.pending.CountDocuments(ctx, bson.M{"email": mail})
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNoPending
+	}
+	return f.sendSignupCode(ctx, mail)
+}
+
+// CompleteRegistration verifies the code, creates the user and returns tokens.
+func (f *AuthFlow) CompleteRegistration(ctx context.Context, mail, code string) (*models.User, *auth.TokenPair, error) {
+	mail = cleanEmail(mail)
+
+	var p models.PendingRegistration
+	if err := f.pending.FindOne(ctx, bson.M{"email": mail}).Decode(&p); err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return nil, nil, ErrNoPending
+		}
+		return nil, nil, err
+	}
+
+	if err := f.otp.Verify(ctx, purposeSignup, mail, code); err != nil {
+		return nil, nil, err
+	}
+
+	permissions := []string{"order:create", "order:read", "profile:update"}
+	firstName := p.FirstName
+	if p.Role == "driver" {
+		permissions = []string{"order:accept", "order:update", "location:update", "profile:update"}
+		if firstName == "" {
+			firstName = p.Username
+		}
+	}
+
+	user := &models.User{
+		Phone:      p.Phone,
+		Email:      p.Email,
+		Username:   p.Username,
+		Password:   p.PasswordHash,
+		IsVerified: true,
+		Role:       models.UserRole{Type: p.Role, Permissions: permissions},
+		Profile:    models.UserProfile{FirstName: firstName},
+	}
+
+	if err := f.users.Create(ctx, user); err != nil {
+		// Someone verified the same phone first, or a stale unverified record appeared.
+		if strings.Contains(err.Error(), "already registered") {
+			return nil, nil, ErrPhoneTaken
+		}
+		return nil, nil, err
+	}
+
+	_, _ = f.pending.DeleteOne(ctx, bson.M{"email": mail})
+
+	tokens, err := auth.GenerateToken(user)
+	if err != nil {
+		return nil, nil, err
+	}
+	_ = f.users.UpdateLastLogin(ctx, user.ID)
+	return user, tokens, nil
+}
+
+// ---------------------------------------------------------------------------
+// Password reset (email or Telegram)
+// ---------------------------------------------------------------------------
+
+type account struct {
+	id      primitive.ObjectID
+	email   string
+	phone   string
+	isAdmin bool
+	found   bool
+}
+
+func (f *AuthFlow) resolveAccount(ctx context.Context, identifier string) account {
+	identifier = strings.TrimSpace(identifier)
+	if identifier == "" {
+		return account{}
+	}
+
+	if strings.Contains(identifier, "@") {
+		mail := cleanEmail(identifier)
+		if u, err := f.users.FindByEmail(ctx, mail); err == nil && u != nil && u.IsVerified {
+			return account{id: u.ID, email: u.Email, phone: u.Phone, found: true}
+		}
+		if a, err := f.admins.FindByEmail(ctx, mail); err == nil && a != nil && a.IsActive {
+			return account{id: a.ID, email: a.Email, phone: a.Phone, isAdmin: true, found: true}
+		}
+		return account{}
+	}
+
+	phone := normalizePhone(identifier)
+	if u, err := f.users.FindByPhone(ctx, phone); err == nil && u != nil && u.IsVerified {
+		return account{id: u.ID, email: u.Email, phone: u.Phone, found: true}
+	}
+	if a, err := f.admins.FindByPhone(ctx, phone); err == nil && a != nil && a.IsActive {
+		return account{id: a.ID, email: a.Email, phone: a.Phone, isAdmin: true, found: true}
+	}
+	return account{}
+}
+
+// StartPasswordReset sends a reset code. For unknown accounts it returns nil
+// without sending, so the endpoint does not reveal which emails/phones exist.
+func (f *AuthFlow) StartPasswordReset(ctx context.Context, identifier, channel string) error {
+	acc := f.resolveAccount(ctx, identifier)
+
+	if channel == "telegram" {
+		return f.resetViaTelegram(ctx, identifier, acc)
+	}
+
+	if !acc.found {
+		return nil
+	}
+	if acc.email == "" {
+		return ErrDeliveryFailed
+	}
+
+	code, err := f.otp.Issue(ctx, purposeReset, acc.id.Hex())
+	if err != nil {
+		return err
+	}
+	if f.emailClient == nil {
+		f.otp.Cancel(ctx, purposeReset, acc.id.Hex())
+		return ErrDeliveryFailed
+	}
+	if _, err := f.emailClient.SendOTPEmail(acc.email, code); err != nil {
+		f.otp.Cancel(ctx, purposeReset, acc.id.Hex())
+		log.Printf("❌ reset email failed: %v", err)
+		return ErrDeliveryFailed
+	}
+	return nil
+}
+
+func (f *AuthFlow) resetViaTelegram(ctx context.Context, identifier string, acc account) error {
+	if !f.tg.Enabled() || f.tg.Username() == "" {
+		return ErrTelegramOff
+	}
+
+	phone := normalizePhone(identifier)
+
+	var link models.TelegramLink
+	linkErr := f.links.FindOne(ctx, bson.M{"_id": phone}).Decode(&link)
+	hasLink := linkErr == nil
+
+	if !hasLink {
+		// Same answer whether or not the account exists.
+		return f.newLinkRequired(ctx, phone, models.LinkPurposeResetPassword, nil, acc.id.Hex())
+	}
+	if !acc.found {
+		return nil
+	}
+
+	code, err := f.otp.Issue(ctx, purposeReset, acc.id.Hex())
+	if err != nil {
+		return err
+	}
+
+	msg := fmt.Sprintf("Your Pedal Delivery password reset code is %s. It is valid for 10 minutes. Never share this code.", code)
+	if err := f.tg.SendMessage(ctx, link.ChatID, msg, nil); err != nil {
+		f.otp.Cancel(ctx, purposeReset, acc.id.Hex())
+		if errors.Is(err, telegram.ErrBlocked) {
+			_, _ = f.links.DeleteOne(ctx, bson.M{"_id": phone})
+			return f.newLinkRequired(ctx, phone, models.LinkPurposeResetPassword, nil, acc.id.Hex())
+		}
+		log.Printf("❌ telegram reset send failed: %v", err)
+		return ErrDeliveryFailed
+	}
+	return nil
+}
+
+// ResetPassword verifies the code and sets the new password.
+func (f *AuthFlow) ResetPassword(ctx context.Context, identifier, code, newPassword string) error {
+	acc := f.resolveAccount(ctx, identifier)
+	if !acc.found {
+		return ErrOTPInvalid
+	}
+
+	if err := f.otp.Verify(ctx, purposeReset, acc.id.Hex(), code); err != nil {
+		return err
+	}
+
+	hash, err := auth.HashPassword(newPassword)
+	if err != nil {
+		return fmt.Errorf("failed to process password: %w", err)
+	}
+
+	if acc.isAdmin {
+		return f.admins.Update(ctx, acc.id, bson.M{"password": hash})
+	}
+	return f.users.Update(ctx, acc.id, bson.M{"password": hash, "otp": nil})
+}
+
+// ---------------------------------------------------------------------------
+// Optional phone verification through Telegram
+// ---------------------------------------------------------------------------
+
+func (f *AuthFlow) newLinkRequired(ctx context.Context, phone, purpose string, userID *primitive.ObjectID, accountID string) error {
+	raw := make([]byte, 18)
+	if _, err := rand.Read(raw); err != nil {
+		return err
+	}
+	token := base64.RawURLEncoding.EncodeToString(raw)
+
+	now := time.Now()
+	doc := models.TelegramLinkToken{
+		Token:     token,
+		Phone:     phone,
+		Purpose:   purpose,
+		UserID:    userID,
+		AccountID: accountID,
+		Status:    models.LinkStatusPending,
+		CreatedAt: now,
+		ExpiresAt: now.Add(linkTokenTTL),
+	}
+	if _, err := f.linkTokens.InsertOne(ctx, doc); err != nil {
+		return err
+	}
+	return &TelegramLinkRequired{DeepLink: fmt.Sprintf("https://t.me/%s?start=%s", f.tg.Username(), token)}
+}
+
+// StartPhoneLink returns the deep link the user opens to verify their phone.
+func (f *AuthFlow) StartPhoneLink(ctx context.Context, userID primitive.ObjectID) (string, error) {
+	if !f.tg.Enabled() || f.tg.Username() == "" {
+		return "", ErrTelegramOff
+	}
+	user, err := f.users.FindByID(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+	if user.PhoneVerified {
+		return "", ErrAlreadyVerified
+	}
+
+	err = f.newLinkRequired(ctx, user.Phone, models.LinkPurposeVerifyPhone, &userID, "")
+	var need *TelegramLinkRequired
+	if errors.As(err, &need) {
+		return need.DeepLink, nil
+	}
+	return "", err
+}
+
+type PhoneStatus struct {
+	Linked   bool `json:"linked"`
+	Verified bool `json:"verified"`
+}
+
+func (f *AuthFlow) PhoneStatus(ctx context.Context, userID primitive.ObjectID) (*PhoneStatus, error) {
+	user, err := f.users.FindByID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	return &PhoneStatus{Linked: user.TelegramChatID != 0, Verified: user.PhoneVerified}, nil
+}
+
+// SendPhoneCode (re)sends the verification code to the linked Telegram chat.
+func (f *AuthFlow) SendPhoneCode(ctx context.Context, userID primitive.ObjectID) error {
+	if !f.tg.Enabled() {
+		return ErrTelegramOff
+	}
+	user, err := f.users.FindByID(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if user.PhoneVerified {
+		return ErrAlreadyVerified
+	}
+	if user.TelegramChatID == 0 {
+		return ErrNotLinked
+	}
+
+	code, err := f.otp.Issue(ctx, purposePhone, userID.Hex())
+	if err != nil {
+		return err
+	}
+	msg := fmt.Sprintf("Your Pedal Delivery phone verification code is %s. It is valid for 10 minutes. Never share this code.", code)
+	if err := f.tg.SendMessage(ctx, user.TelegramChatID, msg, nil); err != nil {
+		f.otp.Cancel(ctx, purposePhone, userID.Hex())
+		if errors.Is(err, telegram.ErrBlocked) {
+			_ = f.users.Update(ctx, userID, bson.M{"telegram_chat_id": int64(0)})
+			return ErrNotLinked
+		}
+		log.Printf("❌ telegram phone code failed: %v", err)
+		return ErrDeliveryFailed
+	}
+	return nil
+}
+
+func (f *AuthFlow) VerifyPhoneCode(ctx context.Context, userID primitive.ObjectID, code string) error {
+	if err := f.otp.Verify(ctx, purposePhone, userID.Hex(), code); err != nil {
+		return err
+	}
+	return f.users.Update(ctx, userID, bson.M{"phone_verified": true})
+}
+
+// ---------------------------------------------------------------------------
+// Telegram bot webhook
+// ---------------------------------------------------------------------------
+
+func (f *AuthFlow) HandleTelegramUpdate(ctx context.Context, upd telegram.Update) {
+	msg := upd.Message
+	if msg == nil || msg.Chat.Type != "private" {
+		return
+	}
+
+	switch {
+	case msg.Contact != nil:
+		f.handleContact(ctx, msg)
+	case strings.HasPrefix(msg.Text, "/start"):
+		f.handleStart(ctx, msg)
+	default:
+		_ = f.tg.SendMessage(ctx, msg.Chat.ID,
+			"I only send Pedal Delivery verification codes. Open the Pedal app and choose “Verify with Telegram” to begin.", nil)
+	}
+}
+
+func (f *AuthFlow) handleStart(ctx context.Context, msg *telegram.Message) {
+	parts := strings.Fields(msg.Text)
+	if len(parts) < 2 {
+		_ = f.tg.SendMessage(ctx, msg.Chat.ID,
+			"Welcome to Pedal Delivery! Open the Pedal app and choose “Verify with Telegram” (or “Forgot password”) to connect your phone number.", nil)
+		return
+	}
+
+	var tok models.TelegramLinkToken
+	err := f.linkTokens.FindOne(ctx, bson.M{
+		"_id": parts[1], "status": models.LinkStatusPending, "expires_at": bson.M{"$gt": time.Now()},
+	}).Decode(&tok)
+	if err != nil {
+		_ = f.tg.SendMessage(ctx, msg.Chat.ID,
+			"This link has expired. Please go back to the Pedal app and try again.", nil)
+		return
+	}
+
+	_, _ = f.linkTokens.UpdateOne(ctx, bson.M{"_id": tok.Token}, bson.M{"$set": bson.M{"chat_id": msg.Chat.ID}})
+
+	_ = f.tg.SendMessage(ctx, msg.Chat.ID,
+		"Tap the button below to share your phone number. We use it only to confirm it matches your Pedal account.",
+		telegram.ShareContactKeyboard("📱 Share my phone number"))
+}
+
+func (f *AuthFlow) handleContact(ctx context.Context, msg *telegram.Message) {
+	chatID := msg.Chat.ID
+
+	// Only accept the sender's own contact, never a forwarded one.
+	if msg.From == nil || msg.Contact.UserID != msg.From.ID {
+		_ = f.tg.SendMessage(ctx, chatID, "Please share your own number using the button.", nil)
+		return
+	}
+
+	var tok models.TelegramLinkToken
+	err := f.linkTokens.FindOne(ctx,
+		bson.M{"chat_id": chatID, "status": models.LinkStatusPending, "expires_at": bson.M{"$gt": time.Now()}},
+		options.FindOne().SetSort(bson.D{{Key: "created_at", Value: -1}}),
+	).Decode(&tok)
+	if err != nil {
+		_ = f.tg.SendMessage(ctx, chatID,
+			"This request has expired. Please go back to the Pedal app and try again.", telegram.RemoveKeyboard())
+		return
+	}
+
+	shared := normalizePhone(msg.Contact.PhoneNumber)
+	if shared != tok.Phone {
+		_ = f.tg.SendMessage(ctx, chatID,
+			"That number does not match the phone number on your Pedal account. Please use the Telegram account that has the same number.",
+			telegram.RemoveKeyboard())
+		return
+	}
+
+	now := time.Now()
+	link := models.TelegramLink{Phone: tok.Phone, ChatID: chatID, TelegramUserID: msg.From.ID, LinkedAt: now}
+	if _, err := f.links.ReplaceOne(ctx, bson.M{"_id": tok.Phone}, link, options.Replace().SetUpsert(true)); err != nil {
+		log.Printf("❌ telegram link save failed: %v", err)
+		_ = f.tg.SendMessage(ctx, chatID, "Something went wrong. Please try again.", telegram.RemoveKeyboard())
+		return
+	}
+	_, _ = f.linkTokens.UpdateOne(ctx, bson.M{"_id": tok.Token}, bson.M{"$set": bson.M{"status": models.LinkStatusLinked}})
+
+	switch tok.Purpose {
+	case models.LinkPurposeVerifyPhone:
+		if tok.UserID != nil {
+			_ = f.users.Update(ctx, *tok.UserID, bson.M{"telegram_chat_id": chatID, "telegram_linked_at": now})
+			f.sendLinkedCode(ctx, chatID, purposePhone, tok.UserID.Hex(), "phone verification")
+		}
+	case models.LinkPurposeResetPassword:
+		if tok.AccountID != "" {
+			f.sendLinkedCode(ctx, chatID, purposeReset, tok.AccountID, "password reset")
+		} else {
+			_ = f.tg.SendMessage(ctx, chatID, "✅ Phone linked.", telegram.RemoveKeyboard())
+		}
+	}
+}
+
+func (f *AuthFlow) sendLinkedCode(ctx context.Context, chatID int64, purpose, ident, label string) {
+	code, err := f.otp.Issue(ctx, purpose, ident)
+	if err != nil {
+		var rl *RateLimitError
+		if errors.As(err, &rl) {
+			_ = f.tg.SendMessage(ctx, chatID, "✅ Phone linked. A code was just sent — please use it, or wait a moment and request a new one in the app.", telegram.RemoveKeyboard())
+			return
+		}
+		log.Printf("❌ issuing %s code failed: %v", label, err)
+		_ = f.tg.SendMessage(ctx, chatID, "✅ Phone linked. Go back to the app and tap “Send code”.", telegram.RemoveKeyboard())
+		return
+	}
+	msg := fmt.Sprintf("✅ Phone linked.\n\nYour Pedal Delivery %s code is %s. It is valid for 10 minutes. Never share this code.", label, code)
+	if err := f.tg.SendMessage(ctx, chatID, msg, telegram.RemoveKeyboard()); err != nil {
+		f.otp.Cancel(ctx, purpose, ident)
+		log.Printf("❌ sending %s code failed: %v", label, err)
+	}
+}
