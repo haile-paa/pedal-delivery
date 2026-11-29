@@ -8,6 +8,7 @@ import {
   Alert,
   Keyboard,
   KeyboardAvoidingView,
+  ScrollView,
   Platform,
   ActivityIndicator,
   Linking,
@@ -129,7 +130,7 @@ const ResetPasswordScreen: React.FC = () => {
   return (
     <KeyboardAvoidingView
       style={styles.container}
-      behavior={Platform.OS === "ios" ? "padding" : undefined}
+      behavior="padding"
     >
       <TouchableOpacity
         style={styles.backButton}
@@ -139,7 +140,11 @@ const ResetPasswordScreen: React.FC = () => {
         <Ionicons name='arrow-back' size={22} color={colors.gray800} />
       </TouchableOpacity>
 
-      <View style={styles.content}>
+      <ScrollView
+        contentContainerStyle={styles.content}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
         <View style={styles.iconCircle}>
           <Ionicons name='key-outline' size={32} color={colors.primary} />
         </View>
@@ -235,7 +240,7 @@ const ResetPasswordScreen: React.FC = () => {
         >
           <Text style={styles.linkText}>Didn't get a code? Resend</Text>
         </TouchableOpacity>
-      </View>
+      </ScrollView>
     </KeyboardAvoidingView>
   );
 };
@@ -264,9 +269,10 @@ const getStyles = (colors: any) =>
       elevation: 3,
     },
     content: {
-      flex: 1,
+      flexGrow: 1,
       justifyContent: "center",
       paddingHorizontal: 24,
+      paddingBottom: 24,
     },
     iconCircle: {
       alignSelf: "center",

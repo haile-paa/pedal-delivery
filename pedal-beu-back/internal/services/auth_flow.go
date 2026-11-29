@@ -178,20 +178,66 @@ func (f *AuthFlow) sendSignupCode(ctx context.Context, mail string) error {
 		log.Printf("❌ signup email failed for %s: %v", mail, err)
 		return ErrDeliveryFailed
 	}
+	f.markPendingChannel(ctx, mail, false)
 	return nil
 }
 
 // ResendSignupCode re-sends the code for a signup that is still pending.
-func (f *AuthFlow) ResendSignupCode(ctx context.Context, mail string) error {
+// channel is "email" (default) or "telegram".
+func (f *AuthFlow) ResendSignupCode(ctx context.Context, mail, channel string) error {
 	mail = cleanEmail(mail)
-	n, err := f.pending.CountDocuments(ctx, bson.M{"email": mail})
+
+	var p models.PendingRegistration
+	if err := f.pending.FindOne(ctx, bson.M{"email": mail}).Decode(&p); err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return ErrNoPending
+		}
+		return err
+	}
+
+	if channel == "telegram" {
+		return f.sendSignupCodeViaTelegram(ctx, &p)
+	}
+	return f.sendSignupCode(ctx, mail)
+}
+
+// markPendingChannel records which channel delivered the currently valid code.
+func (f *AuthFlow) markPendingChannel(ctx context.Context, mail string, viaTelegram bool) {
+	_, _ = f.pending.UpdateOne(ctx, bson.M{"email": cleanEmail(mail)}, bson.M{"$set": bson.M{"code_via_telegram": viaTelegram}})
+}
+
+func (f *AuthFlow) sendSignupCodeViaTelegram(ctx context.Context, p *models.PendingRegistration) error {
+	if !f.tg.Enabled() || f.tg.Username() == "" {
+		return ErrTelegramOff
+	}
+
+	var link models.TelegramLink
+	if err := f.links.FindOne(ctx, bson.M{"_id": p.Phone}).Decode(&link); err != nil {
+		if !errors.Is(err, mongo.ErrNoDocuments) {
+			return err
+		}
+		// First time: the phone must be shared with the bot; the bot then sends the code.
+		return f.newLinkRequired(ctx, p.Phone, models.LinkPurposeSignup, nil, p.Email)
+	}
+
+	code, err := f.otp.Issue(ctx, purposeSignup, p.Email)
 	if err != nil {
 		return err
 	}
-	if n == 0 {
-		return ErrNoPending
+
+	msg := fmt.Sprintf("Your Pedal Delivery registration code is <code>%s</code>. It is valid for 10 minutes. Never share this code.", code)
+	if err := f.tg.SendHTML(ctx, link.ChatID, msg, nil); err != nil {
+		f.otp.Cancel(ctx, purposeSignup, p.Email)
+		if errors.Is(err, telegram.ErrBlocked) {
+			_, _ = f.links.DeleteOne(ctx, bson.M{"_id": p.Phone})
+			return f.newLinkRequired(ctx, p.Phone, models.LinkPurposeSignup, nil, p.Email)
+		}
+		log.Printf("❌ telegram signup code failed: %v", err)
+		return ErrDeliveryFailed
 	}
-	return f.sendSignupCode(ctx, mail)
+
+	f.markPendingChannel(ctx, p.Email, true)
+	return nil
 }
 
 // CompleteRegistration verifies the code, creates the user and returns tokens.
@@ -227,6 +273,18 @@ func (f *AuthFlow) CompleteRegistration(ctx context.Context, mail, code string) 
 		IsVerified: true,
 		Role:       models.UserRole{Type: p.Role, Permissions: permissions},
 		Profile:    models.UserProfile{FirstName: firstName},
+	}
+
+	// The valid code came through the Telegram bot, which only talks to the
+	// owner of this phone number, so the phone counts as verified too.
+	if p.CodeViaTelegram {
+		var link models.TelegramLink
+		if err := f.links.FindOne(ctx, bson.M{"_id": p.Phone}).Decode(&link); err == nil {
+			linkedAt := time.Now()
+			user.PhoneVerified = true
+			user.TelegramChatID = link.ChatID
+			user.TelegramLinkedAt = &linkedAt
+		}
 	}
 
 	if err := f.users.Create(ctx, user); err != nil {
@@ -342,8 +400,8 @@ func (f *AuthFlow) resetViaTelegram(ctx context.Context, identifier string, acc 
 		return err
 	}
 
-	msg := fmt.Sprintf("Your Pedal Delivery password reset code is %s. It is valid for 10 minutes. Never share this code.", code)
-	if err := f.tg.SendMessage(ctx, link.ChatID, msg, nil); err != nil {
+	msg := fmt.Sprintf("Your Pedal Delivery password reset code is <code>%s</code>. It is valid for 10 minutes. Never share this code.", code)
+	if err := f.tg.SendHTML(ctx, link.ChatID, msg, nil); err != nil {
 		f.otp.Cancel(ctx, purposeReset, acc.id.Hex())
 		if errors.Is(err, telegram.ErrBlocked) {
 			_, _ = f.links.DeleteOne(ctx, bson.M{"_id": phone})
@@ -459,8 +517,8 @@ func (f *AuthFlow) SendPhoneCode(ctx context.Context, userID primitive.ObjectID)
 	if err != nil {
 		return err
 	}
-	msg := fmt.Sprintf("Your Pedal Delivery phone verification code is %s. It is valid for 10 minutes. Never share this code.", code)
-	if err := f.tg.SendMessage(ctx, user.TelegramChatID, msg, nil); err != nil {
+	msg := fmt.Sprintf("Your Pedal Delivery phone verification code is <code>%s</code>. It is valid for 10 minutes. Never share this code.", code)
+	if err := f.tg.SendHTML(ctx, user.TelegramChatID, msg, nil); err != nil {
 		f.otp.Cancel(ctx, purposePhone, userID.Hex())
 		if errors.Is(err, telegram.ErrBlocked) {
 			_ = f.users.Update(ctx, userID, bson.M{"telegram_chat_id": int64(0)})
@@ -483,11 +541,19 @@ func (f *AuthFlow) VerifyPhoneCode(ctx context.Context, userID primitive.ObjectI
 // Telegram bot webhook
 // ---------------------------------------------------------------------------
 
+// say sends a bot message and logs failures instead of dropping them silently.
+func (f *AuthFlow) say(ctx context.Context, chatID int64, text string, markup interface{}) {
+	if err := f.tg.SendMessage(ctx, chatID, text, markup); err != nil {
+		log.Printf("❌ telegram reply to chat %d failed: %v", chatID, err)
+	}
+}
+
 func (f *AuthFlow) HandleTelegramUpdate(ctx context.Context, upd telegram.Update) {
 	msg := upd.Message
 	if msg == nil || msg.Chat.Type != "private" {
 		return
 	}
+	log.Printf("📩 telegram update: chat=%d contact=%t text_len=%d", msg.Chat.ID, msg.Contact != nil, len(msg.Text))
 
 	switch {
 	case msg.Contact != nil:
@@ -495,7 +561,7 @@ func (f *AuthFlow) HandleTelegramUpdate(ctx context.Context, upd telegram.Update
 	case strings.HasPrefix(msg.Text, "/start"):
 		f.handleStart(ctx, msg)
 	default:
-		_ = f.tg.SendMessage(ctx, msg.Chat.ID,
+		f.say(ctx, msg.Chat.ID,
 			"I only send Pedal Delivery verification codes. Open the Pedal app and choose “Verify with Telegram” to begin.", nil)
 	}
 }
@@ -503,7 +569,7 @@ func (f *AuthFlow) HandleTelegramUpdate(ctx context.Context, upd telegram.Update
 func (f *AuthFlow) handleStart(ctx context.Context, msg *telegram.Message) {
 	parts := strings.Fields(msg.Text)
 	if len(parts) < 2 {
-		_ = f.tg.SendMessage(ctx, msg.Chat.ID,
+		f.say(ctx, msg.Chat.ID,
 			"Welcome to Pedal Delivery! Open the Pedal app and choose “Verify with Telegram” (or “Forgot password”) to connect your phone number.", nil)
 		return
 	}
@@ -513,14 +579,14 @@ func (f *AuthFlow) handleStart(ctx context.Context, msg *telegram.Message) {
 		"_id": parts[1], "status": models.LinkStatusPending, "expires_at": bson.M{"$gt": time.Now()},
 	}).Decode(&tok)
 	if err != nil {
-		_ = f.tg.SendMessage(ctx, msg.Chat.ID,
+		f.say(ctx, msg.Chat.ID,
 			"This link has expired. Please go back to the Pedal app and try again.", nil)
 		return
 	}
 
 	_, _ = f.linkTokens.UpdateOne(ctx, bson.M{"_id": tok.Token}, bson.M{"$set": bson.M{"chat_id": msg.Chat.ID}})
 
-	_ = f.tg.SendMessage(ctx, msg.Chat.ID,
+	f.say(ctx, msg.Chat.ID,
 		"Tap the button below to share your phone number. We use it only to confirm it matches your Pedal account.",
 		telegram.ShareContactKeyboard("📱 Share my phone number"))
 }
@@ -530,7 +596,7 @@ func (f *AuthFlow) handleContact(ctx context.Context, msg *telegram.Message) {
 
 	// Only accept the sender's own contact, never a forwarded one.
 	if msg.From == nil || msg.Contact.UserID != msg.From.ID {
-		_ = f.tg.SendMessage(ctx, chatID, "Please share your own number using the button.", nil)
+		f.say(ctx, chatID, "Please share your own number using the button.", nil)
 		return
 	}
 
@@ -540,14 +606,14 @@ func (f *AuthFlow) handleContact(ctx context.Context, msg *telegram.Message) {
 		options.FindOne().SetSort(bson.D{{Key: "created_at", Value: -1}}),
 	).Decode(&tok)
 	if err != nil {
-		_ = f.tg.SendMessage(ctx, chatID,
+		f.say(ctx, chatID,
 			"This request has expired. Please go back to the Pedal app and try again.", telegram.RemoveKeyboard())
 		return
 	}
 
 	shared := normalizePhone(msg.Contact.PhoneNumber)
 	if shared != tok.Phone {
-		_ = f.tg.SendMessage(ctx, chatID,
+		f.say(ctx, chatID,
 			"That number does not match the phone number on your Pedal account. Please use the Telegram account that has the same number.",
 			telegram.RemoveKeyboard())
 		return
@@ -557,7 +623,7 @@ func (f *AuthFlow) handleContact(ctx context.Context, msg *telegram.Message) {
 	link := models.TelegramLink{Phone: tok.Phone, ChatID: chatID, TelegramUserID: msg.From.ID, LinkedAt: now}
 	if _, err := f.links.ReplaceOne(ctx, bson.M{"_id": tok.Phone}, link, options.Replace().SetUpsert(true)); err != nil {
 		log.Printf("❌ telegram link save failed: %v", err)
-		_ = f.tg.SendMessage(ctx, chatID, "Something went wrong. Please try again.", telegram.RemoveKeyboard())
+		f.say(ctx, chatID, "Something went wrong. Please try again.", telegram.RemoveKeyboard())
 		return
 	}
 	_, _ = f.linkTokens.UpdateOne(ctx, bson.M{"_id": tok.Token}, bson.M{"$set": bson.M{"status": models.LinkStatusLinked}})
@@ -568,11 +634,13 @@ func (f *AuthFlow) handleContact(ctx context.Context, msg *telegram.Message) {
 			_ = f.users.Update(ctx, *tok.UserID, bson.M{"telegram_chat_id": chatID, "telegram_linked_at": now})
 			f.sendLinkedCode(ctx, chatID, purposePhone, tok.UserID.Hex(), "phone verification")
 		}
+	case models.LinkPurposeSignup:
+		f.sendLinkedCode(ctx, chatID, purposeSignup, tok.AccountID, "registration")
 	case models.LinkPurposeResetPassword:
 		if tok.AccountID != "" {
 			f.sendLinkedCode(ctx, chatID, purposeReset, tok.AccountID, "password reset")
 		} else {
-			_ = f.tg.SendMessage(ctx, chatID, "✅ Phone linked.", telegram.RemoveKeyboard())
+			f.say(ctx, chatID, "✅ Phone linked.", telegram.RemoveKeyboard())
 		}
 	}
 }
@@ -582,16 +650,20 @@ func (f *AuthFlow) sendLinkedCode(ctx context.Context, chatID int64, purpose, id
 	if err != nil {
 		var rl *RateLimitError
 		if errors.As(err, &rl) {
-			_ = f.tg.SendMessage(ctx, chatID, "✅ Phone linked. A code was just sent — please use it, or wait a moment and request a new one in the app.", telegram.RemoveKeyboard())
+			f.say(ctx, chatID, "✅ Phone linked. Go back to the app, wait a few seconds and tap “Resend OTP via Telegram”.", telegram.RemoveKeyboard())
 			return
 		}
 		log.Printf("❌ issuing %s code failed: %v", label, err)
-		_ = f.tg.SendMessage(ctx, chatID, "✅ Phone linked. Go back to the app and tap “Send code”.", telegram.RemoveKeyboard())
+		f.say(ctx, chatID, "✅ Phone linked. Go back to the app and request the code again.", telegram.RemoveKeyboard())
 		return
 	}
-	msg := fmt.Sprintf("✅ Phone linked.\n\nYour Pedal Delivery %s code is %s. It is valid for 10 minutes. Never share this code.", label, code)
-	if err := f.tg.SendMessage(ctx, chatID, msg, telegram.RemoveKeyboard()); err != nil {
+	msg := fmt.Sprintf("✅ Phone linked.\n\nYour Pedal Delivery %s code is <code>%s</code>. It is valid for 10 minutes. Never share this code.", label, code)
+	if err := f.tg.SendHTML(ctx, chatID, msg, telegram.RemoveKeyboard()); err != nil {
 		f.otp.Cancel(ctx, purpose, ident)
 		log.Printf("❌ sending %s code failed: %v", label, err)
+		return
+	}
+	if purpose == purposeSignup {
+		f.markPendingChannel(ctx, ident, true)
 	}
 }

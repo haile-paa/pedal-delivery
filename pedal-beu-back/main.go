@@ -706,7 +706,7 @@ func setupTelegram(tg *telegram.Client) {
 		cancel()
 
 		if err == nil {
-			log.Printf("✅ Telegram bot ready (@%s)", tg.Username())
+			log.Printf("✅ Telegram bot ready (@%s), webhook set to %s/api/v1/telegram/webhook", tg.Username(), baseURL)
 			return
 		}
 		log.Printf("⚠️ Telegram setup attempt %d failed: %v", attempt, err)

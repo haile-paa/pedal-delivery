@@ -727,53 +727,6 @@ export const checkAuth = async (): Promise<{
 
 export default api;
 
-// ── Optional phone verification through Telegram ───────────────────────
-export const phoneAPI = {
-  // Returns the t.me link that opens the Pedal bot.
-  start: async (): Promise<{ success: boolean; link?: string; error?: string }> => {
-    try {
-      const res = await api.post("/users/phone/telegram/start");
-      return { success: true, link: res.data.telegram_link };
-    } catch (error: any) {
-      return {
-        success: false,
-        error: error.response?.data?.error || "Could not start Telegram verification.",
-      };
-    }
-  },
-  status: async (): Promise<{ linked: boolean; verified: boolean } | null> => {
-    try {
-      const res = await api.get("/users/phone/status");
-      return { linked: !!res.data.linked, verified: !!res.data.verified };
-    } catch {
-      return null;
-    }
-  },
-  sendCode: async (): Promise<{ success: boolean; error?: string; retryAfter?: number }> => {
-    try {
-      await api.post("/users/phone/telegram/send-code");
-      return { success: true };
-    } catch (error: any) {
-      return {
-        success: false,
-        error: error.response?.data?.error || "Could not send the code.",
-        retryAfter: error.response?.data?.retry_after,
-      };
-    }
-  },
-  verify: async (code: string): Promise<{ success: boolean; error?: string }> => {
-    try {
-      await api.post("/users/phone/verify", { code: code.trim() });
-      return { success: true };
-    } catch (error: any) {
-      return {
-        success: false,
-        error: error.response?.data?.error || "Verification failed.",
-      };
-    }
-  },
-};
-
 // ── Push notification device token ─────────────────────────────────────
 export const deviceAPI = {
   register: async (token: string, platform: string): Promise<boolean> => {

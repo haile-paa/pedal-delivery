@@ -474,6 +474,8 @@ type SendOTPRequest struct {
 	Phone string `json:"phone,omitempty"`
 	Email string `json:"email" binding:"required,email"`
 	Role  string `json:"role" binding:"required,oneof=customer driver admin"` // Added admin
+	// Channel picks where the code goes: "email" (default) or "telegram".
+	Channel string `json:"channel,omitempty"`
 }
 
 // internal/models/requests.go - Add these types

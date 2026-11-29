@@ -184,7 +184,7 @@ func (h *AuthHandler) SendOTP(c *gin.Context) {
 		return
 	}
 
-	if err := h.flow.ResendSignupCode(c.Request.Context(), req.Email); err != nil {
+	if err := h.flow.ResendSignupCode(c.Request.Context(), req.Email, strings.ToLower(strings.TrimSpace(req.Channel))); err != nil {
 		respondFlowError(c, err)
 		return
 	}
@@ -342,6 +342,11 @@ func (h *AuthHandler) TelegramWebhook(c *gin.Context) {
 	want := os.Getenv("TELEGRAM_WEBHOOK_SECRET")
 	got := c.GetHeader("X-Telegram-Bot-Api-Secret-Token")
 	if want == "" || subtle.ConstantTimeCompare([]byte(want), []byte(got)) != 1 {
+		if want == "" {
+			log.Println("⚠️ telegram webhook called but TELEGRAM_WEBHOOK_SECRET is not set on the server")
+		} else {
+			log.Println("⚠️ telegram webhook rejected: secret header does not match TELEGRAM_WEBHOOK_SECRET (re-register the webhook by restarting the server)")
+		}
 		c.Status(http.StatusUnauthorized)
 		return
 	}

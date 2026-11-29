@@ -29,8 +29,11 @@ type PendingRegistration struct {
 	Username     string             `bson:"username,omitempty"`
 	PasswordHash string             `bson:"password_hash"`
 	Role         string             `bson:"role"`
-	CreatedAt    time.Time          `bson:"created_at"`
-	ExpiresAt    time.Time          `bson:"expires_at"`
+	// CodeViaTelegram is true when the currently valid signup code was
+	// delivered through the Telegram bot, which also proves the phone number.
+	CodeViaTelegram bool      `bson:"code_via_telegram"`
+	CreatedAt       time.Time `bson:"created_at"`
+	ExpiresAt       time.Time `bson:"expires_at"`
 }
 
 // TelegramLink connects a phone number to the Telegram chat that shared it.
@@ -44,6 +47,7 @@ type TelegramLink struct {
 const (
 	LinkPurposeVerifyPhone   = "verify_phone"
 	LinkPurposeResetPassword = "reset_password"
+	LinkPurposeSignup        = "signup"
 
 	LinkStatusPending = "pending"
 	LinkStatusLinked  = "linked"

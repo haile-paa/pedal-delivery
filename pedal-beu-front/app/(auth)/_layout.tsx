@@ -25,7 +25,6 @@ function AuthLayoutContent() {
         }}
       >
         <Stack.Screen name='welcome' />
-        <Stack.Screen name='phone-verification' />
         <Stack.Screen name='profile-setup' />
       </Stack>
     </View>

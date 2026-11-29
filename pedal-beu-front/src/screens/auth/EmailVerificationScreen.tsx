@@ -11,6 +11,10 @@ import {
   Image,
   InteractionManager,
   ActivityIndicator,
+  KeyboardAvoidingView,
+  ScrollView,
+  Keyboard,
+  Linking,
 } from "react-native";
 import Animated, {
   useSharedValue,
@@ -30,9 +34,9 @@ import {
 
 const { width: screenWidth } = Dimensions.get("window");
 
-// EMAIL VERIFICATION — replaces PhoneVerificationScreen as the active
-// verification step. PhoneVerificationScreen.tsx is left in place, unused,
-// in case the phone-OTP flow needs to be restored later.
+// EMAIL VERIFICATION — the code goes to the email by default; "Resend OTP via
+// Telegram" sends it through the Pedal bot instead (same screen, same Verify
+// button, then straight to home).
 const EmailVerificationScreen: React.FC = () => {
   const { colors, isDark } = useTheme();
   const styles = getStyles(colors);
@@ -79,6 +83,24 @@ const EmailVerificationScreen: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [resendTimer, setResendTimer] = useState(0);
+  const [telegramTimer, setTelegramTimer] = useState(0);
+  const [telegramBusy, setTelegramBusy] = useState(false);
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
+
+  useEffect(() => {
+    const show = Keyboard.addListener("keyboardDidShow", () => setKeyboardVisible(true));
+    const hide = Keyboard.addListener("keyboardDidHide", () => setKeyboardVisible(false));
+    return () => {
+      show.remove();
+      hide.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (telegramTimer <= 0) return;
+    const t = setTimeout(() => setTelegramTimer((s) => s - 1), 1000);
+    return () => clearTimeout(t);
+  }, [telegramTimer]);
   const inputRefs = useRef<TextInput[]>([]);
   const shakeAnimation = useSharedValue(0);
 
@@ -194,13 +216,11 @@ const EmailVerificationScreen: React.FC = () => {
           // deferred until that's settled instead of firing in the same
           // tick.
           InteractionManager.runAfterInteractions(() => {
-            // Optional Telegram phone verification comes next; it can be skipped.
-            router.replace({
-              pathname: "/(auth)/phone-verification",
-              params: {
-                role: data.user.role === "driver" || role === "driver" ? "driver" : "customer",
-              },
-            });
+            if (data.user.role === "driver" || role === "driver") {
+              router.replace(`/(driver)/dashboard`);
+            } else {
+              router.replace(`/(customer)/home`);
+            }
           });
         } else {
           console.log("User doesn't exist, navigating to registration...");
@@ -253,6 +273,57 @@ const EmailVerificationScreen: React.FC = () => {
     }
   };
 
+  // Sends the code through the Pedal Telegram bot. The first time, the phone
+  // number must be shared with the bot; the bot then sends the code itself.
+  const handleResendViaTelegram = async () => {
+    if (telegramBusy || telegramTimer > 0) return;
+    setTelegramBusy(true);
+
+    try {
+      const res = await fetch(`${API_BASE_URL}/auth/send-otp`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, role, channel: "telegram" }),
+      });
+      const data = await res.json().catch(() => ({}));
+
+      if (res.ok) {
+        Alert.alert(
+          "Code sent",
+          "Open Telegram and enter the newest code from the Pedal Delivery bot.",
+        );
+        setTelegramTimer(30);
+      } else if (data.code === "telegram_not_linked" && data.telegram_link) {
+        Alert.alert(
+          "Connect Telegram",
+          "Open the Pedal Delivery bot and tap “Share my phone number”. Your code will be sent there, then come back and enter it here.",
+          [
+            { text: "Cancel", style: "cancel" },
+            {
+              text: "Open Telegram",
+              onPress: async () => {
+                try {
+                  await Linking.openURL(data.telegram_link);
+                } catch {
+                  Alert.alert("Error", "Could not open Telegram. Is it installed?");
+                }
+              },
+            },
+          ],
+        );
+      } else if (data.code === "rate_limited" && data.retry_after) {
+        setTelegramTimer(Number(data.retry_after));
+        Alert.alert("Please wait", data.error || "Try again in a moment.");
+      } else {
+        Alert.alert("Error", data.message || data.error || "Could not send the code via Telegram.");
+      }
+    } catch {
+      Alert.alert("Error", "Server error. Please try again.");
+    } finally {
+      setTelegramBusy(false);
+    }
+  };
+
   const handleShowOtpAgain = () => {
     Alert.alert(
       "Resend Code",
@@ -282,14 +353,21 @@ const EmailVerificationScreen: React.FC = () => {
   }
 
   return (
-    <View style={styles.container}>
+    <KeyboardAvoidingView style={styles.container} behavior='padding'>
       <StatusBar barStyle={isDark ? 'light-content' : 'dark-content'} />
 
+      <ScrollView
+        keyboardShouldPersistTaps='handled'
+        showsVerticalScrollIndicator={false}
+        contentContainerStyle={{ paddingBottom: 24 }}
+      >
       <View style={styles.header}>
-        <Image
-          source={require("../../../assets/images/otp-verification.png")}
-          style={styles.animation}
-        />
+        {!keyboardVisible && (
+          <Image
+            source={require("../../../assets/images/otp-verification.png")}
+            style={styles.animation}
+          />
+        )}
         <Text style={styles.title}>Verify Your Email</Text>
         <Text style={styles.subtitle}>
           We've sent a 6-digit OTP to your email address
@@ -347,17 +425,21 @@ const EmailVerificationScreen: React.FC = () => {
 
       <TouchableOpacity
         style={styles.resendButton}
-        onPress={handleResendOtp}
-        disabled={resendTimer > 0}
+        onPress={handleResendViaTelegram}
+        disabled={telegramBusy || telegramTimer > 0}
       >
-        <Text style={styles.resendText}>
-          {resendTimer > 0
-            ? `Resend OTP in ${resendTimer}s`
-            : "Didn't receive code? "}
-          {resendTimer === 0 && (
-            <Text style={styles.resendLink}>Resend OTP</Text>
-          )}
-        </Text>
+        {telegramBusy ? (
+          <ActivityIndicator color={colors.primary} />
+        ) : (
+          <Text style={styles.resendText}>
+            {telegramTimer > 0
+              ? `Resend OTP via Telegram in ${telegramTimer}s`
+              : "Didn't receive code? "}
+            {telegramTimer === 0 && (
+              <Text style={styles.resendLink}>Resend OTP via Telegram</Text>
+            )}
+          </Text>
+        )}
       </TouchableOpacity>
 
       <TouchableOpacity
@@ -374,7 +456,8 @@ const EmailVerificationScreen: React.FC = () => {
           ? "If this is your first time, you'll complete registration after verification"
           : "Drivers must be registered by manager before using this app"}
       </Text>
-    </View>
+      </ScrollView>
+    </KeyboardAvoidingView>
   );
 };
 

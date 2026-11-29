@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "15762040375",
+    "project_id": "pedal-47f1e",
+    "storage_bucket": "pedal-47f1e.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:15762040375:android:da2e336d44d38d1815c1b2",
+        "android_client_info": {
+          "package_name": "com.pedaldelivery.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCooR1ws0TT8ELR-C0iizr8tMt-5QmA-gk"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

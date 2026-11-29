@@ -113,9 +113,23 @@ func (c *Client) LoadIdentity(ctx context.Context) error {
 
 // SendMessage sends plain text. markup may be nil.
 func (c *Client) SendMessage(ctx context.Context, chatID int64, text string, markup interface{}) error {
+	return c.send(ctx, chatID, text, "", markup)
+}
+
+// SendHTML sends text with Telegram's HTML formatting. Wrapping a code in
+// <code>…</code> makes it tap-to-copy in the Telegram app. The caller must only
+// pass trusted text (no user input), since < > & are interpreted as markup.
+func (c *Client) SendHTML(ctx context.Context, chatID int64, html string, markup interface{}) error {
+	return c.send(ctx, chatID, html, "HTML", markup)
+}
+
+func (c *Client) send(ctx context.Context, chatID int64, text, parseMode string, markup interface{}) error {
 	payload := map[string]interface{}{
 		"chat_id": chatID,
 		"text":    text,
+	}
+	if parseMode != "" {
+		payload["parse_mode"] = parseMode
 	}
 	if markup != nil {
 		payload["reply_markup"] = markup
