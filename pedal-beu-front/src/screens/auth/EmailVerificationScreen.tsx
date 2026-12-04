@@ -46,6 +46,8 @@ const EmailVerificationScreen: React.FC = () => {
     role?: "customer" | "driver";
     phone?: string;
     email?: string;
+    via?: "email" | "telegram";
+    telegramLink?: string;
   };
   // Route params vanish if the OS kills the app while the user checks their
   // inbox; the stored copy (see pendingVerification.ts) restores them.
@@ -53,21 +55,26 @@ const EmailVerificationScreen: React.FC = () => {
     role: "customer" | "driver";
     phone: string;
     email: string;
+    via: "email" | "telegram";
   } | null>(null);
-  const [restoreDone, setRestoreDone] = useState(Boolean(routeParams.email));
+  const hasRouteParams = Boolean(routeParams.email || routeParams.phone);
+  const [restoreDone, setRestoreDone] = useState(hasRouteParams);
   const role = (routeParams.role || restored?.role || "customer") as
     | "customer"
     | "driver";
   const phone = routeParams.phone || restored?.phone || "";
   const email = routeParams.email || restored?.email || "";
+  // How this signup is verified: the code goes to the email, or through the Telegram bot.
+  const via: "email" | "telegram" =
+    (routeParams.via || restored?.via) === "telegram" ? "telegram" : "email";
 
   useEffect(() => {
-    if (routeParams.email) return;
+    if (hasRouteParams) return;
     let cancelled = false;
     loadPendingVerification().then((value) => {
       if (cancelled) return;
       if (value) {
-        setRestored({ role: value.role, phone: value.phone, email: value.email });
+        setRestored({ role: value.role, phone: value.phone, email: value.email, via: value.via });
         setRestoreDone(true);
       } else {
         router.replace("/(auth)/welcome");
@@ -168,8 +175,8 @@ const EmailVerificationScreen: React.FC = () => {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          // phone, // PHONE VERIFICATION (commented out — switched to email verification)
-          email,
+          phone,
+          email: email || undefined,
           code: otpString,
           role: role,
         }),
@@ -250,9 +257,10 @@ const EmailVerificationScreen: React.FC = () => {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          // phone, // PHONE VERIFICATION (commented out — switched to email verification)
-          email,
+          phone,
+          email: email || undefined,
           role,
+          channel: "email",
         }),
       });
 
@@ -283,7 +291,7 @@ const EmailVerificationScreen: React.FC = () => {
       const res = await fetch(`${API_BASE_URL}/auth/send-otp`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, role, channel: "telegram" }),
+        body: JSON.stringify({ phone, email: email || undefined, role, channel: "telegram" }),
       });
       const data = await res.json().catch(() => ({}));
 
@@ -321,6 +329,31 @@ const EmailVerificationScreen: React.FC = () => {
       Alert.alert("Error", "Server error. Please try again.");
     } finally {
       setTelegramBusy(false);
+    }
+  };
+
+  // Telegram signups: the first time, the phone number must be shared with the
+  // bot. Registration returns a link for that; open it once on arrival.
+  const openedLinkRef = useRef(false);
+  useEffect(() => {
+    if (via !== "telegram" || !routeParams.telegramLink || openedLinkRef.current) return;
+    openedLinkRef.current = true;
+    const link = routeParams.telegramLink;
+    const timer = setTimeout(() => {
+      Linking.openURL(link).catch(() =>
+        Alert.alert("Error", "Could not open Telegram. Is it installed?"),
+      );
+    }, 500);
+    return () => clearTimeout(timer);
+  }, [via, routeParams.telegramLink]);
+
+  const handleOpenTelegramBot = () => {
+    if (routeParams.telegramLink) {
+      Linking.openURL(routeParams.telegramLink).catch(() =>
+        Alert.alert("Error", "Could not open Telegram. Is it installed?"),
+      );
+    } else {
+      handleResendViaTelegram();
     }
   };
 
@@ -368,20 +401,32 @@ const EmailVerificationScreen: React.FC = () => {
             style={styles.animation}
           />
         )}
-        <Text style={styles.title}>Verify Your Email</Text>
-        <Text style={styles.subtitle}>
-          We've sent a 6-digit OTP to your email address
+        <Text style={styles.title}>
+          {via === "telegram" ? "Verify Your Phone" : "Verify Your Email"}
         </Text>
-        <Text style={styles.emailText}>Email: {email}</Text>
+        <Text style={styles.subtitle}>
+          {via === "telegram"
+            ? "Enter the 6-digit code sent by the Pedal Delivery Telegram bot"
+            : "We've sent a 6-digit OTP to your email address"}
+        </Text>
+        <Text style={styles.emailText}>
+          {via === "telegram" ? `Phone: ${phone}` : `Email: ${email}`}
+        </Text>
         <Text style={styles.roleText}>
           {role === "driver" ? "Driver" : "Customer"}
         </Text>
 
-        <TouchableOpacity onPress={handleShowOtpAgain}>
-          <Text style={styles.helpText}>
-            If you didn't get the OTP, click here
-          </Text>
-        </TouchableOpacity>
+        {via === "email" ? (
+          <TouchableOpacity onPress={handleShowOtpAgain}>
+            <Text style={styles.helpText}>
+              If you didn't get the OTP, click here
+            </Text>
+          </TouchableOpacity>
+        ) : (
+          <TouchableOpacity onPress={handleOpenTelegramBot}>
+            <Text style={styles.helpText}>Open the Telegram bot</Text>
+          </TouchableOpacity>
+        )}
       </View>
 
       <Animated.View style={[styles.otpContainer, animatedStyle]}>
@@ -423,31 +468,49 @@ const EmailVerificationScreen: React.FC = () => {
         </Text>
       </TouchableOpacity>
 
-      <TouchableOpacity
-        style={styles.resendButton}
-        onPress={handleResendViaTelegram}
-        disabled={telegramBusy || telegramTimer > 0}
-      >
-        {telegramBusy ? (
-          <ActivityIndicator color={colors.primary} />
-        ) : (
+      {via === "telegram" ? (
+        <TouchableOpacity
+          style={styles.resendButton}
+          onPress={handleResendViaTelegram}
+          disabled={telegramBusy || telegramTimer > 0}
+        >
+          {telegramBusy ? (
+            <ActivityIndicator color={colors.primary} />
+          ) : (
+            <Text style={styles.resendText}>
+              {telegramTimer > 0
+                ? `Resend OTP via Telegram in ${telegramTimer}s`
+                : "Didn't receive code? "}
+              {telegramTimer === 0 && (
+                <Text style={styles.resendLink}>Resend OTP via Telegram</Text>
+              )}
+            </Text>
+          )}
+        </TouchableOpacity>
+      ) : (
+        <TouchableOpacity
+          style={styles.resendButton}
+          onPress={handleResendOtp}
+          disabled={resendTimer > 0}
+        >
           <Text style={styles.resendText}>
-            {telegramTimer > 0
-              ? `Resend OTP via Telegram in ${telegramTimer}s`
+            {resendTimer > 0
+              ? `Resend OTP in ${resendTimer}s`
               : "Didn't receive code? "}
-            {telegramTimer === 0 && (
-              <Text style={styles.resendLink}>Resend OTP via Telegram</Text>
+            {resendTimer === 0 && (
+              <Text style={styles.resendLink}>Resend OTP</Text>
             )}
           </Text>
-        )}
-      </TouchableOpacity>
+        </TouchableOpacity>
+      )}
 
       <TouchableOpacity
         style={styles.resendButton}
         onPress={handleUseDifferentEmail}
       >
         <Text style={styles.resendText}>
-          Wrong email? <Text style={styles.resendLink}>Start over</Text>
+          {via === "telegram" ? "Wrong number? " : "Wrong email? "}
+          <Text style={styles.resendLink}>Start over</Text>
         </Text>
       </TouchableOpacity>
 

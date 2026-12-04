@@ -61,6 +61,12 @@ func respondFlowError(c *gin.Context, err error) {
 		send(http.StatusConflict, "already_verified", err.Error(), nil)
 	case errors.Is(err, services.ErrInvalidRole):
 		send(http.StatusBadRequest, "invalid_role", err.Error(), nil)
+	case errors.Is(err, services.ErrEmailRequired):
+		send(http.StatusBadRequest, "email_required", err.Error(), nil)
+	case errors.Is(err, services.ErrNoEmail):
+		send(http.StatusBadRequest, "no_email", err.Error(), nil)
+	case errors.Is(err, services.ErrInvalidMethod):
+		send(http.StatusBadRequest, "invalid_method", err.Error(), nil)
 	default:
 		log.Printf("❌ auth flow error: %v", err)
 		send(http.StatusInternalServerError, "server_error", "Something went wrong. Please try again.", nil)
@@ -88,9 +94,10 @@ func adminSetupAllowed(c *gin.Context) bool {
 	return subtle.ConstantTimeCompare([]byte(want), []byte(got)) == 1
 }
 
-func pendingResponse(p *models.PendingRegistration, codeAlreadySent bool) gin.H {
-	return gin.H{
-		"message": "We sent a verification code to your email.",
+func pendingResponse(start *services.RegistrationStart, codeAlreadySent bool) gin.H {
+	p := start.Pending
+	body := gin.H{
+		"message": "Verification code on its way.",
 		"pending": true,
 		"user": gin.H{
 			"phone":     p.Phone,
@@ -99,8 +106,15 @@ func pendingResponse(p *models.PendingRegistration, codeAlreadySent bool) gin.H 
 			"username":  p.Username,
 			"firstName": p.FirstName,
 		},
+		"verify_via":        start.VerifyVia,
 		"code_already_sent": codeAlreadySent,
 	}
+	if start.TelegramLink != "" {
+		// The phone is not linked to the bot yet: the app opens this link, the
+		// user shares the number, and the bot sends the code.
+		body["telegram_link"] = start.TelegramLink
+	}
+	return body
 }
 
 // Register starts a signup. Nothing is saved to `users` until the emailed code is verified.
@@ -120,6 +134,10 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		}
 		req.Phone = normalizePhone(req.Phone)
 		req.Email = strings.ToLower(strings.TrimSpace(req.Email))
+		if req.Email == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "email is required for admins", "message": "email is required for admins"})
+			return
+		}
 		user, tokens, err := h.authService.Register(c.Request.Context(), &req)
 		if err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error(), "message": err.Error()})
@@ -136,11 +154,11 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		return
 	}
 
-	pending, err := h.flow.StartRegistration(c.Request.Context(), services.RegistrationInput{
+	start, err := h.flow.StartRegistration(c.Request.Context(), services.RegistrationInput{
 		Email: req.Email, Phone: req.Phone, FirstName: req.FirstName,
-		Password: req.Password, Role: req.Role,
+		Password: req.Password, Role: req.Role, VerifyVia: req.VerifyVia,
 	})
-	h.finishPending(c, pending, err)
+	h.finishPending(c, start, err)
 }
 
 // RegisterDriver starts a driver signup the same way (username + password).
@@ -152,23 +170,23 @@ func (h *AuthHandler) RegisterDriver(c *gin.Context) {
 		return
 	}
 
-	pending, err := h.flow.StartRegistration(c.Request.Context(), services.RegistrationInput{
+	start, err := h.flow.StartRegistration(c.Request.Context(), services.RegistrationInput{
 		Email: req.Email, Phone: req.Phone, FirstName: req.Username, Username: req.Username,
-		Password: req.Password, Role: "driver",
+		Password: req.Password, Role: "driver", VerifyVia: "email",
 	})
-	h.finishPending(c, pending, err)
+	h.finishPending(c, start, err)
 }
 
-func (h *AuthHandler) finishPending(c *gin.Context, pending *models.PendingRegistration, err error) {
+func (h *AuthHandler) finishPending(c *gin.Context, start *services.RegistrationStart, err error) {
 	if err == nil {
-		c.JSON(http.StatusCreated, pendingResponse(pending, false))
+		c.JSON(http.StatusCreated, pendingResponse(start, false))
 		return
 	}
 
 	// Registering again right after a code was sent: the earlier code is still valid, so continue to the code screen.
 	var rate *services.RateLimitError
-	if errors.As(err, &rate) && pending != nil {
-		c.JSON(http.StatusCreated, pendingResponse(pending, true))
+	if errors.As(err, &rate) && start != nil {
+		c.JSON(http.StatusCreated, pendingResponse(start, true))
 		return
 	}
 
@@ -184,7 +202,12 @@ func (h *AuthHandler) SendOTP(c *gin.Context) {
 		return
 	}
 
-	if err := h.flow.ResendSignupCode(c.Request.Context(), req.Email, strings.ToLower(strings.TrimSpace(req.Channel))); err != nil {
+	if strings.TrimSpace(req.Email) == "" && strings.TrimSpace(req.Phone) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "email or phone is required", "message": "email or phone is required"})
+		return
+	}
+
+	if err := h.flow.ResendSignupCode(c.Request.Context(), req.Email, req.Phone, strings.ToLower(strings.TrimSpace(req.Channel))); err != nil {
 		respondFlowError(c, err)
 		return
 	}
@@ -200,7 +223,12 @@ func (h *AuthHandler) VerifyOTPOnly(c *gin.Context) {
 		return
 	}
 
-	user, tokens, err := h.flow.CompleteRegistration(c.Request.Context(), req.Email, req.Code)
+	if strings.TrimSpace(req.Email) == "" && strings.TrimSpace(req.Phone) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "email or phone is required", "message": "email or phone is required"})
+		return
+	}
+
+	user, tokens, err := h.flow.CompleteRegistration(c.Request.Context(), req.Email, req.Phone, req.Code)
 	if err != nil {
 		respondFlowError(c, err)
 		return

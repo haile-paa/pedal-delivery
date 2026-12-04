@@ -67,6 +67,7 @@ export default function Index() {
               email: pending.email,
               phone: pending.phone,
               role: pending.role,
+              via: pending.via,
             },
           }}
         />

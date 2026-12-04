@@ -38,6 +38,9 @@ const RegisterScreen: React.FC = () => {
   const [firstName, setFirstName] = useState("");
   const [phoneNumber, setPhoneNumber] = useState(params.phone || "");
   const [email, setEmail] = useState(params.email || "");
+  // The code is delivered by ONE method, chosen here: email (needs an email)
+  // or the Pedal Telegram bot (no email needed).
+  const [verifyVia, setVerifyVia] = useState<"email" | "telegram">("email");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -64,7 +67,7 @@ const RegisterScreen: React.FC = () => {
       return;
     }
 
-    if (!email.trim() || !validateEmail(email)) {
+    if (verifyVia === "email" && (!email.trim() || !validateEmail(email))) {
       Alert.alert(t("errorTitle"), t("invalidEmailPrompt"));
       return;
     }
@@ -86,7 +89,8 @@ const RegisterScreen: React.FC = () => {
       const response = await authAPI.register({
         phone: phoneNumber,
         first_name: firstName.trim(),
-        email: email.trim().toLowerCase(),
+        email: verifyVia === "email" ? email.trim().toLowerCase() : undefined,
+        verify_via: verifyVia,
         password,
         role,
       });
@@ -119,10 +123,12 @@ const RegisterScreen: React.FC = () => {
 
         // Persist the step so closing/killing the app to read the email
         // brings the user back to the code page instead of the welcome screen.
+        const pendingEmail = verifyVia === "email" ? email.trim().toLowerCase() : "";
         await savePendingVerification({
           role,
           phone: phoneNumber,
-          email: email.trim().toLowerCase(),
+          email: pendingEmail,
+          via: verifyVia,
         });
 
         router.push({
@@ -130,7 +136,9 @@ const RegisterScreen: React.FC = () => {
           params: {
             role,
             phone: phoneNumber,
-            email: email.trim().toLowerCase(),
+            email: pendingEmail,
+            via: verifyVia,
+            ...(response.telegramLink ? { telegramLink: response.telegramLink } : {}),
           },
         });
       } else {
@@ -201,20 +209,52 @@ const RegisterScreen: React.FC = () => {
         </View>
 
         <View style={styles.inputGroup}>
-          <Text style={styles.label}>{t("emailRequired")}</Text>
-          <TextInput
-            style={styles.input}
-            placeholder='your.email@example.com'
-            placeholderTextColor={colors.gray400}
-            value={email}
-            onChangeText={setEmail}
-            editable={!loading}
-            keyboardType='email-address'
-            autoCapitalize='none'
-            autoCorrect={false}
-          />
-          <Text style={styles.hint}>{t("emailVerificationHint")}</Text>
+          <Text style={styles.label}>Verify my account with</Text>
+          <View style={styles.methodRow}>
+            {(["email", "telegram"] as const).map((m) => (
+              <TouchableOpacity
+                key={m}
+                style={[styles.methodChip, verifyVia === m && styles.methodChipActive]}
+                onPress={() => setVerifyVia(m)}
+                disabled={loading}
+              >
+                <Ionicons
+                  name={m === "email" ? "mail-outline" : "paper-plane-outline"}
+                  size={16}
+                  color={verifyVia === m ? "#fff" : colors.gray600}
+                />
+                <Text
+                  style={[styles.methodText, verifyVia === m && styles.methodTextActive]}
+                >
+                  {m === "email" ? "Email" : "Telegram"}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </View>
         </View>
+
+        {verifyVia === "email" ? (
+          <View style={styles.inputGroup}>
+            <Text style={styles.label}>{t("emailRequired")}</Text>
+            <TextInput
+              style={styles.input}
+              placeholder='your.email@example.com'
+              placeholderTextColor={colors.gray400}
+              value={email}
+              onChangeText={setEmail}
+              editable={!loading}
+              keyboardType='email-address'
+              autoCapitalize='none'
+              autoCorrect={false}
+            />
+            <Text style={styles.hint}>{t("emailVerificationHint")}</Text>
+          </View>
+        ) : (
+          <Text style={styles.hint}>
+            No email needed. We'll send your code through the Pedal Delivery
+            Telegram bot using your phone number.
+          </Text>
+        )}
 
         <View style={styles.inputGroup}>
           <Text style={styles.label}>{t("passwordRequired")}</Text>
@@ -301,6 +341,33 @@ const RegisterScreen: React.FC = () => {
 
 const getStyles = (colors: any, isDark: boolean) =>
   StyleSheet.create({
+    methodRow: {
+      flexDirection: "row",
+      gap: 10,
+    },
+    methodChip: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 6,
+      paddingHorizontal: 18,
+      paddingVertical: 10,
+      borderRadius: 20,
+      borderWidth: 1,
+      borderColor: colors.gray200,
+      backgroundColor: colors.white,
+    },
+    methodChipActive: {
+      backgroundColor: colors.primary,
+      borderColor: colors.primary,
+    },
+    methodText: {
+      fontSize: 14,
+      fontWeight: "600",
+      color: colors.gray600,
+    },
+    methodTextActive: {
+      color: "#fff",
+    },
     container: {
       flex: 1,
       backgroundColor: colors.background,

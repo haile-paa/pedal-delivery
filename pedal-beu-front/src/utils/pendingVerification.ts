@@ -2,11 +2,13 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
 export type PendingRole = "customer" | "driver";
+export type VerifyVia = "email" | "telegram";
 
 export interface PendingVerification {
-  email: string;
+  email: string; // empty when verifying through Telegram
   phone: string;
   role: PendingRole;
+  via: VerifyVia;
   savedAt: number;
 }
 
@@ -32,10 +34,12 @@ export const loadPendingVerification =
       if (!raw) return null;
 
       const parsed: Partial<PendingVerification> = JSON.parse(raw);
+      const via: VerifyVia = parsed.via === "telegram" ? "telegram" : "email";
       const isValid =
-        typeof parsed.email === "string" &&
-        parsed.email.length > 0 &&
         typeof parsed.phone === "string" &&
+        parsed.phone.length > 0 &&
+        (via === "telegram" ||
+          (typeof parsed.email === "string" && parsed.email.length > 0)) &&
         (parsed.role === "customer" || parsed.role === "driver") &&
         typeof parsed.savedAt === "number";
 
@@ -44,7 +48,13 @@ export const loadPendingVerification =
         return null;
       }
 
-      return parsed as PendingVerification;
+      return {
+        email: parsed.email ?? "",
+        phone: parsed.phone as string,
+        role: parsed.role as PendingRole,
+        via,
+        savedAt: parsed.savedAt as number,
+      };
     } catch (error) {
       console.warn("Could not read pending verification:", error);
       return null;

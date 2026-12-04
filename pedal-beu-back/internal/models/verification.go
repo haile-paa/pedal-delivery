@@ -23,7 +23,7 @@ type OTPCode struct {
 // email. The real user document is only created once the code is verified.
 type PendingRegistration struct {
 	ID           primitive.ObjectID `bson:"_id,omitempty"`
-	Email        string             `bson:"email"`
+	Email        string             `bson:"email,omitempty"`
 	Phone        string             `bson:"phone"`
 	FirstName    string             `bson:"first_name"`
 	Username     string             `bson:"username,omitempty"`

@@ -41,6 +41,9 @@ var (
 	ErrNotLinked       = errors.New("telegram is not linked to this account yet")
 	ErrAlreadyVerified = errors.New("phone number is already verified")
 	ErrInvalidRole     = errors.New("invalid role")
+	ErrEmailRequired   = errors.New("email is required when verifying by email")
+	ErrNoEmail         = errors.New("this signup has no email address. Use Telegram to verify")
+	ErrInvalidMethod   = errors.New("verification method must be email or telegram")
 )
 
 // TelegramLinkRequired is returned when a code must go through Telegram but the
@@ -60,6 +63,17 @@ type RegistrationInput struct {
 	Username  string
 	Password  string
 	Role      string
+	// VerifyVia is "email" (default, email required) or "telegram" (no email needed).
+	VerifyVia string
+}
+
+// RegistrationStart is what the app needs after the first registration step.
+type RegistrationStart struct {
+	Pending   *models.PendingRegistration
+	VerifyVia string
+	// TelegramLink is set when the phone must first be shared with the bot;
+	// the bot sends the code right after.
+	TelegramLink string
 }
 
 // AuthFlow owns the multi-step flows: signup verification, password reset and
@@ -93,16 +107,33 @@ func NewAuthFlow(
 func cleanEmail(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 
 // ---------------------------------------------------------------------------
-// Signup: nothing is written to `users` until the email code is verified.
+// Signup: nothing is written to `users` until the code is verified. The person
+// verifies with ONE method: email (needs an email) or the Telegram bot (no
+// email needed). Pending signups, and their codes, are keyed by phone number.
 // ---------------------------------------------------------------------------
 
-func (f *AuthFlow) StartRegistration(ctx context.Context, in RegistrationInput) (*models.PendingRegistration, error) {
+func (f *AuthFlow) StartRegistration(ctx context.Context, in RegistrationInput) (*RegistrationStart, error) {
 	if in.Role != "customer" && in.Role != "driver" {
 		return nil, ErrInvalidRole
 	}
 
+	via := strings.ToLower(strings.TrimSpace(in.VerifyVia))
+	if via == "" {
+		via = "email"
+	}
+	if via != "email" && via != "telegram" {
+		return nil, ErrInvalidMethod
+	}
+
 	mail := cleanEmail(in.Email)
 	phone := normalizePhone(in.Phone)
+
+	if via == "email" && mail == "" {
+		return nil, ErrEmailRequired
+	}
+	if via == "telegram" {
+		mail = "" // Telegram signups do not need an email
+	}
 
 	if err := f.ensureFree(ctx, phone, mail); err != nil {
 		return nil, err
@@ -125,18 +156,29 @@ func (f *AuthFlow) StartRegistration(ctx context.Context, in RegistrationInput) 
 		ExpiresAt:    now.Add(pendingTTL),
 	}
 
-	// A different email can't hold the same phone while pending.
-	if _, err := f.pending.DeleteMany(ctx, bson.M{"phone": phone, "email": bson.M{"$ne": mail}}); err != nil {
-		return nil, err
+	// One pending signup per phone, and one per email.
+	if mail != "" {
+		if _, err := f.pending.DeleteMany(ctx, bson.M{"email": mail, "phone": bson.M{"$ne": phone}}); err != nil {
+			return nil, err
+		}
 	}
-	if _, err := f.pending.ReplaceOne(ctx, bson.M{"email": mail}, doc, options.Replace().SetUpsert(true)); err != nil {
+	if _, err := f.pending.ReplaceOne(ctx, bson.M{"phone": phone}, doc, options.Replace().SetUpsert(true)); err != nil {
 		return nil, err
 	}
 
-	if err := f.sendSignupCode(ctx, mail); err != nil {
-		return &doc, err
+	start := &RegistrationStart{Pending: &doc, VerifyVia: via}
+
+	if via == "telegram" {
+		err := f.sendSignupCodeViaTelegram(ctx, &doc)
+		var need *TelegramLinkRequired
+		if errors.As(err, &need) {
+			start.TelegramLink = need.DeepLink
+			return start, nil
+		}
+		return start, err
 	}
-	return &doc, nil
+
+	return start, f.sendSignupCode(ctx, &doc)
 }
 
 // ensureFree rejects real (verified) accounts and silently clears leftovers
@@ -148,14 +190,18 @@ func (f *AuthFlow) ensureFree(ctx context.Context, phone, mail string) error {
 		}
 		_ = f.users.DeleteUnverified(ctx, u.ID)
 	}
+	if a, err := f.admins.FindByPhone(ctx, phone); err == nil && a != nil {
+		return ErrPhoneTaken
+	}
+
+	if mail == "" {
+		return nil
+	}
 	if u, err := f.users.FindByEmail(ctx, mail); err == nil && u != nil {
 		if u.IsVerified {
 			return ErrEmailTaken
 		}
 		_ = f.users.DeleteUnverified(ctx, u.ID)
-	}
-	if a, err := f.admins.FindByPhone(ctx, phone); err == nil && a != nil {
-		return ErrPhoneTaken
 	}
 	if a, err := f.admins.FindByEmail(ctx, mail); err == nil && a != nil {
 		return ErrEmailTaken
@@ -163,47 +209,68 @@ func (f *AuthFlow) ensureFree(ctx context.Context, phone, mail string) error {
 	return nil
 }
 
-func (f *AuthFlow) sendSignupCode(ctx context.Context, mail string) error {
-	code, err := f.otp.Issue(ctx, purposeSignup, mail)
+// findPending locates the pending signup by phone (preferred) or email.
+func (f *AuthFlow) findPending(ctx context.Context, mail, phone string) (*models.PendingRegistration, error) {
+	filter := bson.M{}
+	switch {
+	case strings.TrimSpace(phone) != "":
+		filter["phone"] = normalizePhone(phone)
+	case strings.TrimSpace(mail) != "":
+		filter["email"] = cleanEmail(mail)
+	default:
+		return nil, ErrNoPending
+	}
+
+	var p models.PendingRegistration
+	if err := f.pending.FindOne(ctx, filter).Decode(&p); err != nil {
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return nil, ErrNoPending
+		}
+		return nil, err
+	}
+	return &p, nil
+}
+
+func (f *AuthFlow) sendSignupCode(ctx context.Context, p *models.PendingRegistration) error {
+	if p.Email == "" {
+		return ErrNoEmail
+	}
+
+	code, err := f.otp.Issue(ctx, purposeSignup, p.Phone)
 	if err != nil {
 		return err
 	}
 	if f.emailClient == nil {
-		f.otp.Cancel(ctx, purposeSignup, mail)
+		f.otp.Cancel(ctx, purposeSignup, p.Phone)
 		log.Println("⚠️ email client not configured; cannot send signup code")
 		return ErrDeliveryFailed
 	}
-	if _, err := f.emailClient.SendOTPEmail(mail, code); err != nil {
-		f.otp.Cancel(ctx, purposeSignup, mail)
-		log.Printf("❌ signup email failed for %s: %v", mail, err)
+	if _, err := f.emailClient.SendOTPEmail(p.Email, code); err != nil {
+		f.otp.Cancel(ctx, purposeSignup, p.Phone)
+		log.Printf("❌ signup email failed for %s: %v", p.Email, err)
 		return ErrDeliveryFailed
 	}
-	f.markPendingChannel(ctx, mail, false)
+	f.markPendingChannel(ctx, p.Phone, false)
 	return nil
 }
 
 // ResendSignupCode re-sends the code for a signup that is still pending.
 // channel is "email" (default) or "telegram".
-func (f *AuthFlow) ResendSignupCode(ctx context.Context, mail, channel string) error {
-	mail = cleanEmail(mail)
-
-	var p models.PendingRegistration
-	if err := f.pending.FindOne(ctx, bson.M{"email": mail}).Decode(&p); err != nil {
-		if errors.Is(err, mongo.ErrNoDocuments) {
-			return ErrNoPending
-		}
+func (f *AuthFlow) ResendSignupCode(ctx context.Context, mail, phone, channel string) error {
+	p, err := f.findPending(ctx, mail, phone)
+	if err != nil {
 		return err
 	}
 
 	if channel == "telegram" {
-		return f.sendSignupCodeViaTelegram(ctx, &p)
+		return f.sendSignupCodeViaTelegram(ctx, p)
 	}
-	return f.sendSignupCode(ctx, mail)
+	return f.sendSignupCode(ctx, p)
 }
 
 // markPendingChannel records which channel delivered the currently valid code.
-func (f *AuthFlow) markPendingChannel(ctx context.Context, mail string, viaTelegram bool) {
-	_, _ = f.pending.UpdateOne(ctx, bson.M{"email": cleanEmail(mail)}, bson.M{"$set": bson.M{"code_via_telegram": viaTelegram}})
+func (f *AuthFlow) markPendingChannel(ctx context.Context, phone string, viaTelegram bool) {
+	_, _ = f.pending.UpdateOne(ctx, bson.M{"phone": phone}, bson.M{"$set": bson.M{"code_via_telegram": viaTelegram}})
 }
 
 func (f *AuthFlow) sendSignupCodeViaTelegram(ctx context.Context, p *models.PendingRegistration) error {
@@ -217,42 +284,37 @@ func (f *AuthFlow) sendSignupCodeViaTelegram(ctx context.Context, p *models.Pend
 			return err
 		}
 		// First time: the phone must be shared with the bot; the bot then sends the code.
-		return f.newLinkRequired(ctx, p.Phone, models.LinkPurposeSignup, nil, p.Email)
+		return f.newLinkRequired(ctx, p.Phone, models.LinkPurposeSignup, nil, p.Phone)
 	}
 
-	code, err := f.otp.Issue(ctx, purposeSignup, p.Email)
+	code, err := f.otp.Issue(ctx, purposeSignup, p.Phone)
 	if err != nil {
 		return err
 	}
 
 	msg := fmt.Sprintf("Your Pedal Delivery registration code is <code>%s</code>. It is valid for 10 minutes. Never share this code.", code)
 	if err := f.tg.SendHTML(ctx, link.ChatID, msg, nil); err != nil {
-		f.otp.Cancel(ctx, purposeSignup, p.Email)
+		f.otp.Cancel(ctx, purposeSignup, p.Phone)
 		if errors.Is(err, telegram.ErrBlocked) {
 			_, _ = f.links.DeleteOne(ctx, bson.M{"_id": p.Phone})
-			return f.newLinkRequired(ctx, p.Phone, models.LinkPurposeSignup, nil, p.Email)
+			return f.newLinkRequired(ctx, p.Phone, models.LinkPurposeSignup, nil, p.Phone)
 		}
 		log.Printf("❌ telegram signup code failed: %v", err)
 		return ErrDeliveryFailed
 	}
 
-	f.markPendingChannel(ctx, p.Email, true)
+	f.markPendingChannel(ctx, p.Phone, true)
 	return nil
 }
 
 // CompleteRegistration verifies the code, creates the user and returns tokens.
-func (f *AuthFlow) CompleteRegistration(ctx context.Context, mail, code string) (*models.User, *auth.TokenPair, error) {
-	mail = cleanEmail(mail)
-
-	var p models.PendingRegistration
-	if err := f.pending.FindOne(ctx, bson.M{"email": mail}).Decode(&p); err != nil {
-		if errors.Is(err, mongo.ErrNoDocuments) {
-			return nil, nil, ErrNoPending
-		}
+func (f *AuthFlow) CompleteRegistration(ctx context.Context, mail, phone, code string) (*models.User, *auth.TokenPair, error) {
+	p, err := f.findPending(ctx, mail, phone)
+	if err != nil {
 		return nil, nil, err
 	}
 
-	if err := f.otp.Verify(ctx, purposeSignup, mail, code); err != nil {
+	if err := f.otp.Verify(ctx, purposeSignup, p.Phone, code); err != nil {
 		return nil, nil, err
 	}
 
@@ -295,7 +357,7 @@ func (f *AuthFlow) CompleteRegistration(ctx context.Context, mail, code string) 
 		return nil, nil, err
 	}
 
-	_, _ = f.pending.DeleteOne(ctx, bson.M{"email": mail})
+	_, _ = f.pending.DeleteOne(ctx, bson.M{"phone": p.Phone})
 
 	tokens, err := auth.GenerateToken(user)
 	if err != nil {

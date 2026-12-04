@@ -338,10 +338,13 @@ type CancellationInfo struct {
 // Request/Response DTOs
 type RegisterRequest struct {
 	Phone     string `json:"phone" binding:"required"`
-	Email     string `json:"email" binding:"required,email"` // now required — used to send the verification OTP
+	// Required only when verifying by email (VerifyVia "email"); Telegram signups need no email.
+	Email     string `json:"email" binding:"omitempty,email"`
 	FirstName string `json:"first_name"`
 	Role      string `json:"role" binding:"required,oneof=customer driver admin"` // Added admin
 	Password  string `json:"password" binding:"required,min=6"`                   // now required for the phone+password sign-in flow
+	// VerifyVia chooses how the signup is verified: "email" (default) or "telegram".
+	VerifyVia string `json:"verify_via,omitempty"`
 }
 
 type LoginRequest struct {
@@ -358,7 +361,7 @@ type LoginWithOTPRequest struct {
 type VerifyOTPRequest struct {
 	// Phone string `json:"phone" binding:"required"` // PHONE VERIFICATION (commented out — switched to email verification)
 	Phone string `json:"phone,omitempty"`
-	Email string `json:"email" binding:"required,email"`
+	Email string `json:"email,omitempty" binding:"omitempty,email"`
 	Code  string `json:"code" binding:"required"`
 	Role  string `json:"role" binding:"required,oneof=customer driver admin"` // Added admin
 }
@@ -472,7 +475,7 @@ type RegisterDriverRequest struct {
 type SendOTPRequest struct {
 	// Phone string `json:"phone" binding:"required"` // PHONE VERIFICATION (commented out — switched to email verification)
 	Phone string `json:"phone,omitempty"`
-	Email string `json:"email" binding:"required,email"`
+	Email string `json:"email,omitempty" binding:"omitempty,email"`
 	Role  string `json:"role" binding:"required,oneof=customer driver admin"` // Added admin
 	// Channel picks where the code goes: "email" (default) or "telegram".
 	Channel string `json:"channel,omitempty"`

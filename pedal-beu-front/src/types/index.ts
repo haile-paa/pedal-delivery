@@ -64,6 +64,9 @@ export interface AuthResponse {
   exists?: boolean; // For OTP verification
   otp?: string; // For development only
   error?: string;
+  // Registration step one: how the code is being delivered.
+  verifyVia?: "email" | "telegram";
+  telegramLink?: string; // set when the phone must first be shared with the bot
 }
 
 export interface RegisterRequest {
@@ -72,6 +75,7 @@ export interface RegisterRequest {
   first_name: string;
   role: "customer" | "driver";
   password?: string; // Optional, auto-generated for drivers
+  verify_via?: "email" | "telegram"; // email is only needed for "email"
 }
 
 export interface LoginRequest {

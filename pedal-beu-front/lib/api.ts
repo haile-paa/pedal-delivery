@@ -265,6 +265,8 @@ export const authAPI = {
         message: "Registration successful",
         user: response.data.user,
         tokens: response.data.tokens,
+        verifyVia: response.data.verify_via,
+        telegramLink: response.data.telegram_link,
       };
     } catch (error: any) {
       return {

@@ -13,6 +13,7 @@ import { useRouter, useLocalSearchParams } from "expo-router";
 import { LinearGradient } from "expo-linear-gradient";
 import { colors } from "../../src/theme/colors";
 import { API_BASE_URL } from "../../src/utils/constants";
+import { savePendingVerification } from "../../src/utils/pendingVerification";
 
 const DriverFormScreen: React.FC = () => {
   const router = useRouter();
@@ -102,31 +103,25 @@ const DriverFormScreen: React.FC = () => {
       const registerData = await registerRes.json();
 
       if (registerRes.ok) {
-        // Then send OTP for verification
-        const otpRes = await fetch(`${API_BASE_URL}/auth/send-otp`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            // phone: phoneNumber, // PHONE VERIFICATION (commented out — switched to email verification)
-            email: email.trim().toLowerCase(),
-            role: "driver",
-          }),
+        // The server already emailed the verification code while registering
+        // (calling send-otp again would hit its 30 second cooldown).
+        const driverEmail = email.trim().toLowerCase();
+        await savePendingVerification({
+          role: "driver",
+          phone: phoneNumber,
+          email: driverEmail,
+          via: "email",
         });
 
-        const otpData = await otpRes.json();
-
-        if (otpRes.ok) {
-          router.push({
-            pathname: "/(auth)/email-verification",
-            params: {
-              role: "driver",
-              phone: phoneNumber,
-              email: email.trim().toLowerCase(),
-            },
-          });
-        } else {
-          Alert.alert("Error", otpData.message || "Failed to send OTP");
-        }
+        router.push({
+          pathname: "/(auth)/email-verification",
+          params: {
+            role: "driver",
+            phone: phoneNumber,
+            email: driverEmail,
+            via: "email",
+          },
+        });
       } else {
         Alert.alert("Error", registerData.message || "Registration failed");
       }

@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -229,6 +230,24 @@ func createVerificationIndexes(ctx context.Context) {
 		}
 	}
 
+	// Like ensure, but if an index with the same keys and different options
+	// already exists (Mongo error 85/86), drop it and create the new one.
+	ensureReplacing := func(col *mongo.Collection, label, name string, model mongo.IndexModel) {
+		_, err := col.Indexes().CreateOne(ctx, model)
+		if err == nil {
+			return
+		}
+		var cmdErr mongo.CommandError
+		if errors.As(err, &cmdErr) && (cmdErr.Code == 85 || cmdErr.Code == 86) {
+			_, _ = col.Indexes().DropOne(ctx, name)
+			if _, err2 := col.Indexes().CreateOne(ctx, model); err2 != nil {
+				log.Printf("⚠️  index %s: %v", label, err2)
+			}
+			return
+		}
+		log.Printf("⚠️  index %s: %v", label, err)
+	}
+
 	// TTL indexes: Mongo removes expired documents automatically.
 	ensure(Coll("otp_codes"), "otp_codes.expires_at", mongo.IndexModel{
 		Keys:    bson.D{{Key: "expires_at", Value: 1}},
@@ -238,12 +257,14 @@ func createVerificationIndexes(ctx context.Context) {
 		Keys:    bson.D{{Key: "expires_at", Value: 1}},
 		Options: options.Index().SetExpireAfterSeconds(0),
 	})
-	ensure(Coll("pending_registrations"), "pending_registrations.email", mongo.IndexModel{
-		Keys:    bson.D{{Key: "email", Value: 1}},
+	// Signups are keyed by phone (email is optional). Earlier versions made
+	// the email index unique and the phone index plain, so replace them.
+	ensureReplacing(Coll("pending_registrations"), "pending_registrations.phone", "phone_1", mongo.IndexModel{
+		Keys:    bson.D{{Key: "phone", Value: 1}},
 		Options: options.Index().SetUnique(true),
 	})
-	ensure(Coll("pending_registrations"), "pending_registrations.phone", mongo.IndexModel{
-		Keys: bson.D{{Key: "phone", Value: 1}},
+	ensureReplacing(Coll("pending_registrations"), "pending_registrations.email", "email_1", mongo.IndexModel{
+		Keys: bson.D{{Key: "email", Value: 1}},
 	})
 	ensure(Coll("telegram_link_tokens"), "telegram_link_tokens.expires_at", mongo.IndexModel{
 		Keys:    bson.D{{Key: "expires_at", Value: 1}},
